@@ -21,7 +21,7 @@ npm run dev    # http://localhost:5175/?node=<url>&dao=<process id>
 | Consumer | How |
 |---|---|
 | Paralith (venue site) | imports the client, draws its own styled DAO page, deploys its own DAO for TEST-Rune. Yap is a dependency of Paralith, not part of it. |
-| Kiln | a launched token can optionally spawn a Yap DAO; Kiln links to it by process id. Kiln never requires one. |
+| Rugless | a launched token can optionally spawn a Yap DAO; Rugless links to it by process id. Rugless never requires one. |
 
 ## Not yet moved here
 
