@@ -16,11 +16,32 @@ export function savedNode(fallback = DEFAULT_NODE) {
   catch { return DEFAULT_NODE; }
 }
 
-export function targetFromSearch(search: string, fallback = DEFAULT_NODE) {
+/** Nodes as a trust list: normalized, in order, each once; anything invalid is left out. */
+export function trustedNodes(...nodes: Array<string | null | undefined>) {
+  const out: string[] = [];
+  for (const value of nodes) {
+    try { const node = normalizeNode(value ?? ''); if (!out.includes(node)) out.push(node); } catch { /* not a node */ }
+  }
+  return out;
+}
+
+/**
+ * The DAO and node a URL asks for. A link's node is taken only with a DAO and
+ * only when `allowed`; any other is returned as `ask`, and the page opens
+ * nothing until the user answers.
+ */
+export function targetFromSearch(search: string, fallback: string, allowed: (node: string) => boolean) {
   const params = new URLSearchParams(search);
-  let node = fallback;
-  try { if (params.get('node')) node = normalizeNode(params.get('node')!); } catch { /* use the saved node */ }
-  return { node, dao: params.get('dao') || '' };
+  const dao = params.get('dao') || '';
+  let linked = '';
+  try { if (params.get('node')) linked = normalizeNode(params.get('node')!); } catch { /* use the saved node */ }
+  if (!ID.test(dao) || !linked || linked === fallback) return { node: fallback, dao, ask: '' };
+  return allowed(linked) ? { node: linked, dao, ask: '' } : { node: fallback, dao, ask: linked };
+}
+
+/** A node URL for a label: everything but `https://`, so plain HTTP still shows. */
+export function hostOf(node: string) {
+  return node.replace(/^https:\/\//, '');
 }
 
 export function parseDaoTarget(value: string, node: string) {

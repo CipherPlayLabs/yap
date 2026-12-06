@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  bucketOf, matchesSearch, parseBucket, parseInfo, readDirectory, randomNonce, registerTags, withNonce,
+  bucketOf, matchesSearch, parseBucket, parseInfo, readDirectory, readRegistered, randomNonce, registerTags, withNonce,
 } from './launchpad.ts';
 
 const id = (s) => (s + 'x'.repeat(43)).slice(0, 43);
@@ -58,6 +58,19 @@ test('readDirectory reads yapinfo and all 16 buckets, newest first', async () =>
   assert.equal(keys.length, 17);
   assert.deepEqual(dir.listed.map((r) => r.id), [FROG, YAPDAO]);
   assert.equal(await readDirectory(async () => null), null, 'no launchpad, no directory');
+});
+
+test('a DAO is verified only when the launchpad registers or features it', async () => {
+  const published = { yapinfo: JSON.parse(INFO), [`daos-${bucketOf(FROG)}`]: [row(FROG, 2)] };
+  const read = async (key) => published[key] ?? '<!DOCTYPE html><html></html>';
+  assert.equal(await readRegistered(read, FROG), true, 'registered');
+  assert.equal(await readRegistered(read, YAPDAO), true, 'featured');
+  assert.equal(await readRegistered(read, id('yapSTRANGER')), false);
+  // A row in the wrong bucket does not count, and a bad id is never looked up.
+  const wrong = [...Array(400)].map((_, i) => id(`yapW${i}`)).find((d) => bucketOf(d) !== bucketOf(FROG));
+  published[`daos-${bucketOf(FROG)}`].push(row(wrong, 3));
+  assert.equal(await readRegistered(read, wrong), false);
+  assert.equal(await readRegistered(async () => { throw new Error('read'); }, 'short'), false);
 });
 
 test('matchesSearch: name or ticker contains, id starts with', () => {

@@ -55,7 +55,10 @@ Dao=<id>` lists a DAO only when its spawn message (read with `ao.resolve`) runs
 the reference's code plus one nonce line, on this scheduler, with keys and
 rules `dao.lua` accepts; the listing's name and token come from that spawn.
 Owners are the deploying wallet and the Yap DAO (`gov.lua`): `Admin.Feature`,
-`Admin.Unfeature`, `Admin.Delist`. Published: `yapinfo` and `daos-0..15`.
+`Admin.Unfeature`, `Admin.Delist` (permanent: a delisted id never registers
+again). Every wallet message counts once, within 15 minutes of its `Signed-At`,
+as in the DAO (`docs/DAO.md`). Published: `yapinfo`, `daos-0..15` and
+`yapdelisted`.
 The live ids are in `src/deployment.json`, which the site reads.
 
 ## Scope

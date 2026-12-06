@@ -75,6 +75,20 @@ local function testShimSign(msg)
   msg.commitments = { harness = { alg = "rsa-pss-sha512", committer = committer } }
 end
 
+--- What a real wallet client adds to a message it signs, for an unstamped
+--- wallet-signed body: `Signed-At` (fresh.lua), the assignment time, when the
+--- suite named none. A suite that tests replays gives each message its own
+--- signature id, as every real signature has.
+local function testShimWallet(msg, req)
+  if type(msg) ~= "table" or testShimFromProcess(msg) ~= nil then return end
+  if type(msg.commitments or msg.Commitments) ~= "table" then return end
+  for k in pairs(msg) do
+    if type(k) == "string" and (k:lower():gsub("[-_]", "")) == "signedat" then return end
+  end
+  local at = type(req) == "table" and (req.timestamp or req.Timestamp) or nil
+  if at ~= nil then msg["signed-at"] = string.format("%d", math.tointeger(tonumber(at)) or 0) end
+end
+
 TestShimDeliveries = TestShimDeliveries or 0
 
 --- The scheduler's door for a local push, on a request the suite built bare.
@@ -172,6 +186,7 @@ for _, name in ipairs({ "compute", "PairCompute", "VaultCompute", "DaoCompute", 
       TargetDoorTestBase = base
       if inject then base["scheduler-location"] = TestSchedulerId end
       testShimSign(body)
+      testShimWallet(body, req)
       TestShimAdmit(req, testShimScheduler(base))
       -- NOT under pcall. A contract's compute ends in collectgarbage("collect"),
       -- and on Luerl a collect inside a pcall frame corrupts the state pcall

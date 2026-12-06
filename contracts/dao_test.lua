@@ -32,7 +32,12 @@ local function suite(part)
   local SELF = "SELFdao" .. string.rep("s", 36)
   local HOUR = 3600 * 1000
 
-  local function sig(who) return { sig1 = { committer = who, alg = "rsa-pss-sha512" } } end
+  --- A real signature: every message its own id (fresh.lua refuses a repeat).
+  local signatures = 0
+  local function sig(who)
+    signatures = signatures + 1
+    return { ["sig" .. string.format("%d", signatures)] = { committer = who, alg = "rsa-pss-sha512" } }
+  end
 
   local function definition(tags)
     local def = { commitments = sig(OWNER), ["scheduler-location"] = SCHED }
@@ -371,23 +376,26 @@ local function suite(part)
     and transfer.Action == "Transfer" and transfer.Recipient == ALICE and transfer.Quantity == "200"
     and transfer["X-Transfer-Sequence"] == "1", transfer and json.encode(transfer))
   ok("a payout is pending until the token confirms", (published("daoinfo") or {}).PendingPayouts == 1)
-  r, res = send(DAVE, { Action = "Resend-Payout", Payout = transfer and transfer["X-Reference"] })
-  ok("a stranger cannot resend someone's payout", errOf(r) == "Only the payout's recipient can resend it"
-    and not (res and res.results and res.results.outbox), errOf(r))
-  r = deliver(OTHER, { Action = "Resend-Payout", Payout = transfer and transfer["X-Reference"] })
-  ok("nor can another process", errOf(r) == "Only the payout's recipient can resend it", errOf(r))
+  -- A resend repeats the sequence, which only a sequenced-v1 token pays once:
+  -- an unsequenced one would pay it again out of other stakers' tokens.
+  local UNSEQUENCED = "The token has not shown it pays a sequence once (sequenced-v1), so a payout cannot be resent"
   r, res = send(ALICE, { Action = "Resend-Payout", Payout = transfer and transfer["X-Reference"] })
+  ok("no resend, even by the recipient, until the token says it pays a sequence once",
+    errOf(r) == UNSEQUENCED and not (res and res.results and res.results.outbox), errOf(r))
+  send(ALICE, { Action = "Debit-Notice", ["X-Reference"] = "none", ["Transfer-Protocol"] = "sequenced-v1" })
+  deliver(TOKEN, { Action = "Debit-Notice", ["X-Reference"] = "none", ["X-Transfer-Protocol"] = "sequenced-v1" })
+  ok("neither a wallet nor an X- tag a sender could forward says it",
+    DaoState.tokenSequenced == false and (published("daoinfo") or {}).TokenSequenced == false)
+  deliver(TOKEN, { Action = "Debit-Notice", ["X-Reference"] = "none", ["Transfer-Protocol"] = "sequenced-v1" })
+  ok("the token's own notice does", DaoState.tokenSequenced == true
+    and (published("daoinfo") or {}).TokenSequenced == true)
+  r, res = send(DAVE, { Action = "Resend-Payout", Payout = transfer and transfer["X-Reference"] })
   local again = res and res.results and res.results.outbox and res.results.outbox.payout
-  ok("the recipient's resend repeats the same sequence", again and again["X-Transfer-Sequence"] == "1"
-    and again["X-Reference"] == transfer["X-Reference"])
-  local burnRef = transfer and transfer["X-Reference"]
-  local row = DaoState.payouts[burnRef]
-  local realAccount = row and row.account
-  if row then row.account = string.rep("0", 43) end
-  r, res = send(DAVE, { Action = "Resend-Payout", Payout = burnRef })
-  ok("anyone may resend a payout to the burn address, which signs nothing",
-    r and r.resent == true and res.results.outbox and res.results.outbox.payout, errOf(r))
-  if row then row.account = realAccount end
+  ok("then anyone may resend, so an unpushed payout cannot hold the window shut",
+    r and r.resent == true and again and again["X-Transfer-Sequence"] == "1"
+    and again["X-Reference"] == transfer["X-Reference"] and again.Recipient == ALICE, errOf(r))
+  r = deliver(OTHER, { Action = "Resend-Payout", Payout = transfer and transfer["X-Reference"] })
+  ok("a process too", r and r.resent == true, errOf(r))
   r = send(ALICE, { Action = "Debit-Notice", ["X-Reference"] = transfer and transfer["X-Reference"] })
   ok("a wallet cannot confirm a payout", errOf(r) == "Not authorised", errOf(r))
   r = deliver(TOKEN, { Action = "Debit-Notice", Recipient = ALICE, Quantity = "200",
@@ -703,8 +711,9 @@ local function suite(part)
     deliver(TOKEN, { Action = "Credit-Notice", Sender = ERIN, Quantity = "1",
       Reference = "t" .. string.format("%d", 500000 + i) })
   end
-  ok("at most 256 references are remembered", DaoState.creditCount == 256
-    and DaoState.creditFloor > 0, tostring(DaoState.creditCount) .. " " .. tostring(DaoState.creditFloor))
+  ok("at most 256 references are remembered, the busiest sender giving way",
+    DaoState.creditCount == 256 and DaoState.creditFloor == 0 and (DaoState.creditFloors[ERIN] or 0) > 500000,
+    tostring(DaoState.creditCount) .. " " .. tostring(DaoState.creditFloors[ERIN]))
   local staked = (published("daoinfo") or {}).TotalStaked
   r = stake(ERIN, 5, "t1")
   ok("a forgotten reference is still a replay", r and r.staked == "unchanged", json.encode(r))
@@ -713,6 +722,10 @@ local function suite(part)
     and (published("daoinfo") or {}).TotalStaked == staked, json.encode(r))
   r = stake(ERIN, 5, "t600000")
   ok("a new reference stakes", r and r.staked == "5", json.encode(r))
+  -- One sender's deposits never move another's floor: a stranger's notice
+  -- that arrives late, below the busy sender's floor, still stakes.
+  r = stake(CAROL, 5, "t400001")
+  ok("another sender's late notice is not pushed under the floor", r and r.staked == "5", json.encode(r))
   r = stake(ERIN, 5, "not-a-sequence")
   ok("a reference that is no transfer sequence is quarantined", errOf(r)
     and errOf(r):find("not a transfer sequence", 1, true) ~= nil, errOf(r))
@@ -838,9 +851,37 @@ local function suite(part)
     ok("once it clears the same withdrawal pays", rawOf(paid) ~= nil
       and rawOf(paid):find('"withdrawn":"10"', 1, true) ~= nil and DaoState.payoutSeq == seq + 1, rawOf(paid))
 
+    -- A signed message counts once, near the time it was signed (fresh.lua):
+    -- anyone can read it off the schedule and post the same bytes again.
+    stake(BOB, 5)
+    local replayed = { commitments = sig(BOB), target = SELF, Action = "Unstake", Quantity = "1" }
+    -- The same request for SELF both times: the body is signed for this DAO.
+    local function post() T = T + 1000; return compute(base, { body = replayed, timestamp = T, process = SELF }, {}) end
+    local once = rawOf(post())
+    local cooling = snap(BOB)
+    local twice = rawOf(post())
+    ok("a replayed signed Unstake is refused and moves nothing",
+      once ~= nil and once:find('"unstaked":"1"', 1, true) ~= nil
+        and twice == '{"error":"This signed message was already processed"}'
+        and snap(BOB) == cooling, tostring(once) .. " | " .. tostring(twice))
+    local _, old = send(BOB, { Action = "Unstake", Quantity = "1", ["Signed-At"] = tostring(T - 16 * 60 * 1000) })
+    ok("a message signed more than 15 minutes ago is refused",
+      rawOf(old) == '{"error":"Signed-At is more than 15 minutes from now; check the clock"}', rawOf(old))
+    local _, ahead = send(BOB, { Action = "Unstake", Quantity = "1", ["Signed-At"] = tostring(T + 17 * 60 * 1000) })
+    ok("so is one dated more than 15 minutes ahead",
+      rawOf(ahead) == '{"error":"Signed-At is more than 15 minutes from now; check the clock"}', rawOf(ahead))
+    local _, undated = send(BOB, { Action = "Unstake", Quantity = "1", ["Signed-At"] = "" })
+    ok("a wallet message without Signed-At is refused",
+      rawOf(undated) == '{"error":"Signed-At (unix milliseconds) is required"}', rawOf(undated))
+    local spent = DaoState.fresh.count
+    T = T + 16 * 60 * 1000
+    send(BOB, { Action = "Info" })
+    ok("spent ids are forgotten once no copy could pass the window",
+      DaoState.fresh.count == 1 and spent > 1, tostring(DaoState.fresh.count) .. " of " .. tostring(spent))
+
     -- A VM that wakes without its globals and finds no usable checkpoint refuses
     -- everything rather than forget every stake.
-    send(BOB, { Action = "Checkpoint" })
+    send(SCHED, { Action = "Checkpoint" })
     local savedState, savedCheckpoint, savedCommit = DaoState, base.daostate, base.daocommit
     infoBefore = select(2, published("daoinfo"))
     DaoState, base.daostate = nil, nil
@@ -855,7 +896,8 @@ local function suite(part)
     base.daocommit = savedCommit
     local back = send(BOB, { Action = "Info" })
     ok("the true checkpoint restores every stake", back and back.TotalStaked == json.decode(infoBefore).TotalStaked
-      and DaoState ~= nil and DaoState.revision == savedState.revision, json.encode(back))
+      -- +1: the Info itself is a signed message, and spending it is state.
+      and DaoState ~= nil and DaoState.revision == savedState.revision + 1, json.encode(back))
   end
   end
   r = ignored
@@ -963,6 +1005,45 @@ local function suite(part)
   ok("a wallet-list line becomes counts and its wallets can still take theirs back", r and r.On == false
     and (room("dao")[2].x or {}).laugh == 1 and #second.v == 1, json.encode(room("dao")[2]))
 
+  -- Who reacted is the whole address. The old 32-bit base-31 hash let two
+  -- addresses collide with no search at all: raising one character by 1 and
+  -- lowering the next by 31 ("Aa" -> "BB") leaves the polynomial unchanged.
+  do
+    local function oldHash(who, kind)
+      local h, text = 0, who .. "|" .. kind
+      for i = 1, #text do h = (h * 31 + string.byte(text, i)) % 4294967291 end
+      return h
+    end
+    local X1 = ("CollideAa" .. string.rep("c", 43)):sub(1, 43)
+    local X2 = ("CollideBB" .. string.rep("c", 43)):sub(1, 43)
+    stake(X1, 1)
+    stake(X2, 1)
+    ok("the two addresses collide under the old hash", X1 ~= X2 and oldHash(X1, "fire") == oldHash(X2, "fire"))
+    talk(X1, { Action = "React", Room = DAO, Line = tostring(second.id), Reaction = "fire" })
+    local _, rawRoom = room("dao")
+    r = talk(X2, { Action = "React", Room = DAO, Line = tostring(second.id), Reaction = "fire" })
+    _, rawRoom = room("dao")
+    ok("a colliding wallet adds its own reaction instead of taking another's back", r and r.On == true
+      and rawRoom:find('"fire":2', 1, true) ~= nil, rawRoom)
+    r = talk(X2, { Action = "React", Room = DAO, Line = tostring(second.id), Reaction = "fire" })
+    _, rawRoom = room("dao")
+    ok("and takes back only its own", r and r.On == false and rawRoom:find('"fire":1', 1, true) ~= nil
+      and second.v[#second.v] == X1 .. "|fire", json.encode(second.v))
+
+    -- An entry saved in the old hash form (a checkpoint from before) still
+    -- counts and still fills the line, and no wallet can match it any more.
+    second.v[#second.v + 1] = oldHash(X1, "eyes")
+    second.x.eyes = 1
+    r = talk(X2, { Action = "React", Room = DAO, Line = tostring(second.id), Reaction = "eyes" })
+    _, rawRoom = room("dao")
+    ok("an old hash entry is not taken back by a colliding wallet", r and r.On == true
+      and rawRoom:find('"eyes":2', 1, true) ~= nil, rawRoom)
+    talk(X2, { Action = "React", Room = DAO, Line = tostring(second.id), Reaction = "eyes" })
+    _, rawRoom = room("dao")
+    ok("the old entry keeps counting", rawRoom:find('"eyes":1', 1, true) ~= nil
+      and second.v[#second.v] == oldHash(X1, "eyes"), rawRoom)
+  end
+
   r = talk(OWNER, { Action = "Admin.Remove", Room = DAO, Line = tostring(first) })
   ok("the contract has no chat removal", errOf(r) and errOf(r):find("unknown action", 1, true) ~= nil
     and #room("dao") == 2, errOf(r))
@@ -993,8 +1074,12 @@ local function suite(part)
 
   -- Checkpoint and restore ------------------------------------------------------------
 
-  send(BOB, { Action = "Checkpoint" })
   r = send(BOB, { Action = "Checkpoint" })
+  ok("a wallet cannot force a checkpoint", errOf(r) == "Only this DAO's scheduler can force a checkpoint",
+    json.encode(r))
+  r = send(SCHED, { Action = "Checkpoint" })
+  ok("the DAO's scheduler can", r and r.error == nil and type(r.checkpoint) == "boolean", json.encode(r))
+  r = send(SCHED, { Action = "Checkpoint" })
   ok("a checkpoint of unchanged state is a no-op", r and r.checkpoint == false, json.encode(r))
   local before = published("daoinfo")
   DaoState = nil

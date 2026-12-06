@@ -59,14 +59,22 @@ If the definition is invalid, `daoinfo.Problem` says why and every action except
 | `Vote` | staker | `Proposal`, `Side` = Yes / No / NoWithVeto / Abstain | one vote, final; its weight is the active stake the voter held before the proposal opened |
 | `Cancel` | the proposer | `Proposal` | allowed only before anyone has voted; the proposal and its room are deleted, not kept as a result |
 | `Finalize` | anyone | — | closes due proposals (every message also does this) |
-| `Resend-Payout` | the payout's recipient | `Payout` | re-sends an unconfirmed payout with the **same** sequence |
+| `Resend-Payout` | anyone, once the token is `TokenSequenced` | `Payout` | re-sends an unconfirmed payout with the **same** sequence |
 | `Debit-Notice` | the token only | `X-Reference` | marks a payout as settled |
 | `Admin.SetRules` | the DAO itself (a passed self-action) | any changeable rule tag | new rules for proposals opened afterwards, within the floors above |
 | `Post` | wallet with active stake | `Room`, `Text` (≤280), `ReplyTo` (optional line id) | a chat line; one per wallet per 3 s |
 | `React` | wallet with active stake | `Room`, `Line`, `Reaction` = up / down / fire / laugh / eyes | toggles the wallet's reaction; one per wallet per 3 s, at most 50 reactions a line |
-| `Checkpoint`, `Info` | anyone | — | forces a state checkpoint (a no-op if nothing changed since the last one) / returns `daoinfo` |
+| `Checkpoint` | the DAO's scheduler | — | forces a state checkpoint (a no-op if nothing changed since the last one) |
+| `Info` | anyone | — | returns `daoinfo` |
 
 Tag names and action names match regardless of case and separators (`-`, `_`).
+
+**Every wallet message counts once.** A wallet-signed message carries `Signed-At`
+(unix milliseconds; the SDK and `hbclient.mjs` add it). The DAO refuses one more than
+15 minutes from the scheduler's time either way, and remembers the signature ids it has
+honoured until that window closes, so the same bytes posted again are refused
+("This signed message was already processed"), whatever the first one did. Process
+pushes are their scheduler's word and are not checked.
 
 A notice that claims to come from a process is believed only when this process's own
 scheduler signed the delivery. Only a real RSA-PSS signature identifies a wallet; an
@@ -194,8 +202,8 @@ All of this is readable at `/<pid>~process@1.0/now/<key>`:
 Amounts are decimal strings. Times and counts are integers.
 
 **Chat.** Every DAO has one (`contracts/chat.lua`, embedded); only wallets
-with active stake post or react. Who reacted is kept in state as one short hash per
-(wallet, reaction), never published. `Room` is
+with active stake post or react. Who reacted is kept in state as the exact
+`<wallet>|<reaction>`, never published. `Room` is
 `<dao>` or `<dao>:p<id>` for a kept proposal; a proposal's room goes when the proposal
 leaves the kept list, so rooms are bounded to 1 + Max-Active-Proposals + 50. All rooms
 are ONE published key: every slot pays per published key, and bytes are the cheap side.
@@ -207,19 +215,26 @@ carries `X-Reference` (the payout id) and `X-Transfer-Sequence` (a counter that 
 goes up). The DAO never has more than 255 payouts unconfirmed, which keeps it inside
 Rune's 256-sequence window. Tokens that do not use the sequence tag ignore it.
 
+A payout can be resent only once the token has said, on a notice of its own, that it
+pays a sequence once: an un-prefixed `Transfer-Protocol: sequenced-v1` tag on a
+Credit- or Debit-Notice (a sender can forward only `X-` tags). `daoinfo.TokenSequenced`
+shows it. From then on anyone may resend, so a payout nobody pushed cannot keep the
+window shut. Before it, no resend is possible: an unsequenced token would pay it twice.
+
 ## Known limits
 
 - A different token sent to the DAO is counted (`ignored`) and **not returned**.
-- Replay protection keeps the last 256 Credit-Notice references. The lowest sequence is
-  forgotten first and becomes a floor: any reference at or below it is treated as a
-  replay, so a genuine notice arriving more than 256 DAO deposits late is not credited.
-  A reference that is not `t<n>` is quarantined.
+- Replay protection keeps 256 Credit-Notice references in all. When there are more,
+  the sender holding the most loses its lowest one, which becomes THAT sender's floor:
+  any later reference of that sender at or below it is treated as a replay. One sender's
+  deposits never move another's floor, so a stranger cannot push your late notice under
+  it. A reference that is not `t<n>` is quarantined.
 - A deposit the DAO cannot read (bad `Sender` or `Quantity`) is quarantined.
   Because there is no admin, nobody can recover it. Rune never sends such a deposit.
 - There is no delegation and no vote changes. Both are deliberate for v1.
 - An action is one message, sent once; nothing confirms the receiver acted on it.
 - Chat is permanent: there is no removal verb; moderation is hiding in the UI.
-- A DAO's token must publish `ProcessTransferProtocol = sequenced-v1` (Yap Create and `deploy-dao.mjs` check it): a resent payout is paid once only because the token dedupes its sequence. A pending payout to the burn address cannot be resent.
+- A DAO's token must publish `ProcessTransferProtocol = sequenced-v1` (Yap Create and `deploy-dao.mjs` check it): a resent payout is paid once only because the token dedupes its sequence. Tokens deployed before `Transfer-Protocol` was added to their notices never prove it, so their payouts cannot be resent.
 
 ## Interfaces
 

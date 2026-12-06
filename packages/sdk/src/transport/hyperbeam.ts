@@ -605,13 +605,14 @@ function itemFields(tags: Tag[]): Map<string, string> {
   };
   put('type', 'Message');
   for (const t of AO_TAGS) put(t.name, t.value);
+  // When this was signed: a contract honours a wallet's message once, and only
+  // within minutes of it (backend/native/fresh.lua). A tag may override it.
+  put('signed-at', String(Date.now()));
   for (const t of tags) put(t.name, t.value);
   // ANS-104 items are content-addressed, so two identical messages have the
-  // same id. `schedule.forward.computer` does NOT currently collapse them —
-  // byte-identical items were verified landing in two separate slots and both
-  // taking effect — but a scheduler that did would silently drop the second of
-  // two identical actions, and "feed twice in a row" is exactly that shape.
-  // This is cheap insurance against a scheduler that behaves correctly.
+  // same id, and our scheduler assigns a signed message at most once per
+  // process (a second copy is 409 "Message already scheduled"). Two identical
+  // actions, "feed twice in a row", must therefore differ in a byte.
   put('random-seed', String(Math.floor(Math.random() * 1e9)));
   return fields;
 }

@@ -13,8 +13,8 @@
 --- wallets that posted or reacted within the last GAP.
 ---
 --- A line publishes reaction COUNTS (`x = { fire = 3 }`), never who reacted.
---- Who reacted is kept only as a short hash per (wallet, reaction) in `v`,
---- which is state, not published, so a toggle can be undone exactly.
+--- Who reacted is kept as `<wallet>|<reaction>` in `v`, which is state, not
+--- published, so a toggle is undone by exactly the wallet that made it.
 ---
 --- Each operation takes (st, msg, ctx) and returns a reply table, or nil and
 --- why. ctx = { who, now, admin, room = fn(raw) -> canonical id | nil,
@@ -94,7 +94,7 @@ local function counts(line)
 end
 
 --- `{ <room>: [lines] }` for every non-empty room `keep(id)` accepts. Each
---- line is `{ id, a, m, at, r?, x? }`; the reaction hashes stay in state.
+--- line is `{ id, a, m, at, r?, x? }`; who reacted (`v`) stays in state.
 function Chat.view(st, keep)
   local out = jsonObject({})
   for id, room in pairs(st.rooms) do
@@ -120,13 +120,14 @@ local function paced(clock, who, now)
   return true
 end
 
---- A (wallet, reaction) pair as a number below 2^32: what `v` keeps instead
---- of a 43-character address. Addresses are hashes of keys, so nobody can
---- choose one that collides with somebody else's entry.
-local function reactionHash(who, kind)
-  local h, text = 0, who .. "|" .. kind
-  for i = 1, #text do h = (h * 31 + string.byte(text, i)) % 4294967291 end
-  return h
+--- A (wallet, reaction) pair as `v` keeps it: the whole address, so two
+--- wallets are never one entry. `v` once held a 32-bit hash of this string
+--- instead, which a wallet could be ground to collide with (two adjacent
+--- address characters trade 1 for 31 with no search at all); those numeric
+--- entries still count and still fill the line, but no wallet can match one,
+--- so nobody can take one back.
+local function reactionKey(who, kind)
+  return who .. "|" .. kind
 end
 
 local function openRoom(st, id, ctx)
@@ -188,13 +189,13 @@ function Chat.post(st, msg, ctx)
 end
 
 --- A line written before counts kept `x.kind` as a list of wallets: turn it
---- into counts and hashes once, the first time it is reacted to again.
+--- into counts and `v` entries once, the first time it is reacted to again.
 local function upgrade(line)
   if type(line.v) ~= "table" then line.v = {} end
   if type(line.x) ~= "table" then return end
   for kind, value in pairs(line.x) do
     if type(value) == "table" then
-      for _, voter in ipairs(value) do line.v[#line.v + 1] = reactionHash(tostring(voter), kind) end
+      for _, voter in ipairs(value) do line.v[#line.v + 1] = reactionKey(tostring(voter), kind) end
       line.x[kind] = #value
     end
   end
@@ -216,8 +217,8 @@ function Chat.react(st, msg, ctx)
   local kind = word(tag(msg, "Reaction"))
   if not kind or not REACTIONS[kind] then return nil, "Reaction is up, down, fire, laugh or eyes" end
   upgrade(line)
-  local hash, at = reactionHash(who, kind), nil
-  for i, seen in ipairs(line.v) do if int(seen, -1) == hash then at = i end end
+  local key, at = reactionKey(who, kind), nil
+  for i, seen in ipairs(line.v) do if seen == key then at = i end end
   if not at and #line.v >= Chat.REACTIONS_KEPT then
     if #line.v == 0 then line.v = nil end
     return nil, "That line has all the reactions it can take"
@@ -232,7 +233,7 @@ function Chat.react(st, msg, ctx)
     table.remove(line.v, at)
     n = n - 1
   else
-    line.v[#line.v + 1] = hash
+    line.v[#line.v + 1] = key
     n = n + 1
   end
   line.x[kind] = n > 0 and n or nil

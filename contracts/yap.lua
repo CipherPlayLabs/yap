@@ -37,10 +37,11 @@
 ---                       (optional, "yap"; "" accepts any id)
 ---
 --- Published, a bounded key set: `yapinfo` (config, counts, the featured list
---- and Gov.info()), and `daos-0` .. `daos-15` (the directory, bucketed by the
---- sum of the id's bytes mod 16). The buckets ARE the state: a VM that wakes
---- without its globals rebuilds from them and refuses if they disagree with
---- `yapinfo`. NOT `info`: the node owns it (CLAUDE.md).
+--- and Gov.info()), `daos-0` .. `daos-15` (the directory, bucketed by the
+--- sum of the id's bytes mod 16) and `yapdelisted` (every id an owner ever
+--- delisted, rewritten only by Admin.Delist). These keys ARE the state: a VM
+--- that wakes without its globals rebuilds from them and refuses if they
+--- disagree with `yapinfo`. NOT `info`: the node owns it (CLAUDE.md).
 ---
 --- Luerl-safe: no goto, no table.move, every number narrowed through `int`.
 --- Bundled after sha256.lua and gov.lua (`Gov`, `GovState`), json.lua and
@@ -304,6 +305,128 @@ local function definitionTag(base, name)
   return value
 end
 
+-- BEGIN fresh (backend/native/fresh.lua, verbatim; checked by fresh.test.mjs)
+local Fresh = (function()
+--- fresh.lua -- a wallet's signed message counts once, and only near the time
+--- it says it was signed.
+---
+--- Anyone can read a signed message off a process's public schedule and post
+--- the same bytes again. Our scheduler refuses a second copy (it assigns a
+--- signed message at most once per process), but a contract must not depend on
+--- the node it happens to run on. So a message that a WALLET's signature makes
+--- count carries `Signed-At` (unix milliseconds, signed like every tag), and:
+---
+---   * it is refused when Signed-At is more than WINDOW away from the
+---     scheduler's assignment time, either way;
+---   * the ids of the signatures honoured are remembered until that window
+---     closes for them, and a remembered id is refused.
+---
+--- A message counts once whatever its outcome: a refused action is spent too,
+--- or a copy could succeed later, once the state let it.
+---
+--- Memory is bounded by time, not by a count: an id is dropped once no copy of
+--- it could pass the window. Process pushes are their scheduler's word and are
+--- never checked here.
+---
+--- Copied verbatim between BEGIN/END fresh markers into each contract that uses
+--- it (checked by fresh.test.mjs). Loaded as `(function() <this file> end)()`;
+--- returns a table. ASCII only; Luerl-safe: no goto, no table.move, every
+--- number narrowed.
+
+local F = {}
+
+F.WINDOW = 15 * 60 * 1000
+
+local SIG = { ["rsa-pss-sha512"] = true, ["rsa-pss-sha256"] = true, ["ed25519-sha512"] = true }
+
+local function int(v)
+  if type(v) == "number" then return math.tointeger(v) end
+  if type(v) == "string" and v:match("^%d+$") and #v <= 15 then return math.tointeger(tonumber(v)) end
+  return nil
+end
+
+--- Signed-At by folded name (`signed-at`, `Signed_At`, `SignedAt`); two
+--- spellings that disagree are none.
+local function signedAt(msg)
+  local found = nil
+  for k, v in pairs(msg) do
+    if type(k) == "string" and (k:lower():gsub("[-_]", "")) == "signedat" then
+      if found ~= nil and found ~= v then return nil end
+      found = v
+    end
+  end
+  return int(found)
+end
+
+--- The ids of a body's real signatures.
+local function signatureIds(msg)
+  local out = {}
+  local c = msg.commitments or msg.Commitments
+  if type(c) ~= "table" then return out end
+  for id, s in pairs(c) do
+    if type(id) == "string" and type(s) == "table" and s.committer and SIG[s.type or s.alg] then
+      out[#out + 1] = id
+    end
+  end
+  return out
+end
+
+--- A book of honoured ids: `{ ids = { [id] = expiry }, count = n }`, kept in
+--- the contract's state so a restore brings it back. Cheap when it is one.
+function F.book(b)
+  if type(b) == "table" and type(b.ids) == "table" and math.type(b.count) == "integer" then return b end
+  if type(b) ~= "table" then b = {} end
+  b.ids = type(b.ids) == "table" and b.ids or {}
+  local n = 0
+  for id, expiry in pairs(b.ids) do
+    b.ids[id] = int(expiry) or 0
+    n = n + 1
+  end
+  b.count = n
+  return b
+end
+
+local Last, LastNow, LastOk, LastWhy = nil, nil, nil, nil
+
+local function judge(book, msg, now)
+  if type(msg) ~= "table" then return nil, "Not signed" end
+  now = int(now)
+  if not now then return nil, "The assignment carries no time" end
+  local at = signedAt(msg)
+  if not at then return nil, "Signed-At (unix milliseconds) is required" end
+  if now - at > F.WINDOW or at - now > F.WINDOW then
+    return nil, "Signed-At is more than 15 minutes from now; check the clock"
+  end
+  local ids = signatureIds(msg)
+  if #ids == 0 then return nil, "Not signed" end
+  local expired = {}
+  for id, expiry in pairs(book.ids) do
+    if expiry < now then expired[#expired + 1] = id end
+  end
+  for _, id in ipairs(expired) do book.ids[id] = nil end
+  book.count = book.count - #expired
+  for _, id in ipairs(ids) do
+    if book.ids[id] then return nil, "This signed message was already processed" end
+  end
+  for _, id in ipairs(ids) do
+    book.ids[id] = at + F.WINDOW
+    book.count = book.count + 1
+  end
+  return true
+end
+
+--- Honour `msg` at assignment time `now`: true, or nil and why. Asking again
+--- about the same body at the same time (one slot) gives the same answer.
+function F.accept(book, msg, now)
+  if msg ~= nil and Last == msg and LastNow == now then return LastOk, LastWhy end
+  local ok, why = judge(book, msg, now)
+  Last, LastNow, LastOk, LastWhy = msg, now, ok, why
+  return ok, why
+end
+
+return F
+end)()
+-- END fresh
 -- State ------------------------------------------------------------------------------
 
 local Dirty, Touched = {}, {}
@@ -318,6 +441,9 @@ local function S()
   s.count = int(s.count, 0)
   s.next = int(s.next, 1)
   s.featured = type(s.featured) == "table" and s.featured or {}
+  s.delisted = type(s.delisted) == "table" and s.delisted or {}
+  s.delistedCount = int(s.delistedCount, 0)
+  s.fresh = Fresh.book(s.fresh)
   return s
 end
 
@@ -369,6 +495,18 @@ local function restore(base)
     end
   end
   if count ~= int(info.Daos, -1) then return nil, "Directory restore is incomplete" end
+  -- A restore never un-delists: the list must hold exactly the count yapinfo
+  -- names (0 before the list existed), or nothing runs.
+  local delisted, delistedCount = {}, 0
+  local list = {}
+  if base.yapdelisted ~= nil then list = decodedTable(base.yapdelisted) end
+  if type(list) ~= "table" then return nil, "The delisted list is unreadable" end
+  for _, id in ipairs(list) do
+    if not validId(id) or delisted[id] or daos[id] then return nil, "The delisted list is malformed" end
+    delisted[id] = true
+    delistedCount = delistedCount + 1
+  end
+  if delistedCount ~= int(info.Delisted, 0) then return nil, "The delisted list is incomplete" end
   local featured = {}
   for _, f in ipairs(type(info.Featured) == "table" and info.Featured or {}) do
     if type(f) == "table" and validId(f.dao) and text(f.name, NAME_MAX) then
@@ -376,7 +514,8 @@ local function restore(base)
     end
   end
   YapState = { revision = published, daos = daos, count = count,
-    next = math.max(int(info.Next, 1), high + 1), featured = featured }
+    next = math.max(int(info.Next, 1), high + 1), featured = featured,
+    delisted = delisted, delistedCount = delistedCount }
   Gov.restore(info, "Gov", true)
   return true
 end
@@ -476,23 +615,60 @@ for _, rule in ipairs(RULES) do SPAWN_KEYS[rule[1]] = true end
 local SPAWN_WORDS = {}
 for key in pairs(SPAWN_KEYS) do SPAWN_WORDS[word(key)] = key end
 
---- nil, or why the spawn message carries a key it must not.
-local function strangeKey(pid)
-  if not canResolve() then return "The DAO's spawn message cannot be listed" end
+--- Every key the spawn message carries, as a set (a nested message is listed
+--- as `<key>+link`), or nil and why it carries one it must not.
+local function spawnKeys(pid)
+  if not canResolve() then return nil, "The DAO's spawn message cannot be listed" end
   local ok, status, value = pcall(ao.resolve, "/" .. pid .. "/keys")
   if not ok or status ~= "ok" or type(value) ~= "table" or next(value) == nil then
-    return "The DAO's spawn message cannot be listed"
+    return nil, "The DAO's spawn message cannot be listed"
   end
+  local keys = {}
   for _, key in pairs(value) do
-    if type(key) ~= "string" then return "The DAO's spawn message cannot be listed" end
+    if type(key) ~= "string" then return nil, "The DAO's spawn message cannot be listed" end
     key = key:gsub("%+link$", "")
     if not SPAWN_KEYS[key] then
       local canonical = SPAWN_WORDS[word(key) or ""]
-      if canonical then return "The DAO's spawn key " .. key .. " is not spelled " .. canonical end
-      return "The DAO's spawn message carries an unexpected key: " .. key
+      if canonical then return nil, "The DAO's spawn key " .. key .. " is not spelled " .. canonical end
+      return nil, "The DAO's spawn message carries an unexpected key: " .. key
+    end
+    keys[key] = true
+  end
+  return keys
+end
+
+--- The keys `verify` reads as text. Each is absent from the spawn message or
+--- a string: presence comes from the key listing, never from whether a value
+--- happened to read as a string, so a list or a nested message under one of
+--- these names is refused rather than read as "not there".
+local TEXT_KEYS = {
+  "scheduler-location", "scheduler", "device", "type", "scheduler-device", "execution-device",
+  "dao-name", "dao-token", "dao-ticker", "dao-denomination", "slash-recipient",
+}
+for _, rule in ipairs(RULES) do TEXT_KEYS[#TEXT_KEYS + 1] = rule[1] end
+
+--- The text fields of a spawn message by key, or nil and why one is not text.
+local function spawnText(pid, keys)
+  local fields = {}
+  for _, key in ipairs(TEXT_KEYS) do
+    if keys[key] then
+      local ok, status, value = pcall(ao.resolve, "/" .. pid .. "/" .. key)
+      if not ok or status ~= "ok" or type(value) ~= "string" then
+        return nil, "The DAO's spawn key " .. key .. " is not text"
+      end
+      fields[key] = value
     end
   end
-  return nil
+  return fields
+end
+
+--- The decimals a token's spawn message declares (`token-denomination`, read
+--- exactly as products/rugless/contracts/token.lua reads it), or nil when it
+--- declares none; false when it declares something that is not 0 to 18.
+local function tokenDenomination(token)
+  local ok, status, value = pcall(ao.resolve, "/" .. token .. "/token-denomination")
+  if not ok or status ~= "ok" then return nil end
+  return wholeTag(value, 0, 18) or false
 end
 
 --- The directory row a DAO's spawn message earns, or nil, why.
@@ -500,15 +676,16 @@ local function verify(dao)
   local c = S().config
   if not canResolve() then return nil, "This node cannot read spawn messages (no ao.resolve)" end
   if not validId(SelfScheduler) then return nil, "This process does not know its scheduler" end
-  local t = function(key) return spawnField(dao, key) end
   if not runsReference(dao, c.reference) then return nil, "The DAO is not the canonical stake-dao/1 code" end
-  local strange = strangeKey(dao)
-  if strange then return nil, strange end
+  local keys, strange = spawnKeys(dao)
+  if not keys then return nil, strange end
+  local fields, notText = spawnText(dao, keys)
+  if not fields then return nil, notText end
+  local t = function(key) return fields[key] end
   -- A DAO believes `from-process` when its scheduler signs it: a scheduler the
   -- spawner chose could forge its token's Credit-Notices.
   if t("scheduler-location") ~= SelfScheduler then return nil, "The DAO is not scheduled by the launchpad's scheduler" end
-  local routed = t("scheduler")
-  if routed ~= nil and routed ~= SelfScheduler then return nil, "The DAO is routed to another scheduler" end
+  if keys["scheduler"] and t("scheduler") ~= SelfScheduler then return nil, "The DAO is routed to another scheduler" end
   if t("device") ~= "process@1.0" or t("type") ~= "Process" or t("scheduler-device") ~= "scheduler@1.0" then
     return nil, "The DAO is not a plain process@1.0 on scheduler@1.0"
   end
@@ -521,6 +698,13 @@ local function verify(dao)
   if t("dao-denomination") ~= nil then
     denomination = wholeTag(t("dao-denomination"), 0, 18)
     if not denomination then return nil, "Dao-Denomination must be 0 to 18" end
+  end
+  -- A token whose own spawn message declares its decimals must agree with the
+  -- DAO's display decimals. A token that declares none (rune.lua keeps them in
+  -- code) is checked by the site against its live tokeninfo instead.
+  local declared = tokenDenomination(token)
+  if declared == false or (declared ~= nil and declared ~= denomination) then
+    return nil, "Dao-Denomination does not match the token's Token-Denomination"
   end
   local values = {}
   for _, rule in ipairs(RULES) do
@@ -561,10 +745,18 @@ local function infoView()
   return {
     Standard = STANDARD, Configured = s.configured == true, Problem = s.problem,
     Reference = c.reference, Device = c.device, VanityPrefix = c.prefix,
-    Daos = s.count, Next = s.next, MaxDaos = MAX_DAOS, Buckets = BUCKETS,
+    Daos = s.count, Next = s.next, MaxDaos = MAX_DAOS, Buckets = BUCKETS, Delisted = s.delistedCount,
     Featured = featured, FeaturedMax = FEATURED_MAX,
     Revision = s.revision, Gov = Gov.info(),
   }
+end
+
+--- Every delisted id, sorted so a replay publishes the same bytes.
+local function delistedView()
+  local out = {}
+  for id in pairs(S().delisted) do out[#out + 1] = id end
+  table.sort(out)
+  return out
 end
 
 local function reply(base, value)
@@ -592,6 +784,7 @@ H["Register"] = function(base, msg)
     return fail(base, "A Yap DAO id starts with " .. prefix)
   end
   if s.daos[dao] then return fail(base, "Already registered") end
+  if s.delisted[dao] then return fail(base, "Delisted: this DAO cannot register again") end
   if dao == s.config.reference then return fail(base, "The reference process is not a DAO") end
   if s.count >= MAX_DAOS then return fail(base, "The directory is full") end
   local found, why = verify(dao)
@@ -655,7 +848,9 @@ H["Admin.Unfeature"] = function(base, msg, req)
   return reply(base, { Action = "Unfeatured", Dao = dao, Featured = #s.featured })
 end
 
---- Take a DAO out of the directory (spam, a dead token). It may register again.
+--- Take a DAO out of the directory (spam, a dead token), for good: its id is
+--- recorded and Register refuses it from then on, so a delisted spammer pays
+--- for a new spawn to take a slot again. The list grows only by owner action.
 H["Admin.Delist"] = function(base, msg, req)
   if not owner(base, req) then return fail(base, "Not authorised") end
   local s = S()
@@ -663,6 +858,9 @@ H["Admin.Delist"] = function(base, msg, req)
   if not validId(dao) or not s.daos[dao] then return fail(base, "Not registered") end
   s.daos[dao] = nil
   s.count = s.count - 1
+  s.delisted[dao] = true
+  s.delistedCount = s.delistedCount + 1
+  Dirty.delisted = true
   Touched[bucketOf(dao)] = true
   local at = featuredAt(dao)
   if at then table.remove(s.featured, at) end
@@ -704,12 +902,23 @@ function YapCompute(base, req)
   S()
   local configProblem = configure(base)
 
+  -- A wallet's signed message counts once, near the time it was signed
+  -- (fresh.lua): Register, Admin.* and Gov.* alike, so an owner's old message
+  -- posted again by anyone is spent. The book is VM heap, not published.
+  local stale = nil
+  if wallet(msg, base) then
+    local fresh, why = Fresh.accept(S().fresh, msg, Now)
+    if not fresh then stale = why end
+  end
+
   local action = tag(msg, "Action") or "none"
   local handler = resolveHandler(action)
   local result
   YapGovChanged = false
+  if stale then
+    result = fail(base, stale)
   -- Gov.* (gov.lua): outside pcall, an upgrade runs a chunk.
-  if not handler and Gov.handle(base, req) then
+  elseif not handler and Gov.handle(base, req) then
     result = base
     if YapGovChanged then markState() end
   elseif not handler then
@@ -727,6 +936,7 @@ function YapCompute(base, req)
   for b = 0, BUCKETS - 1 do
     if initial or Touched[b] then result["daos-" .. asString(b)] = encode(bucketView(b)) end
   end
+  if initial or Dirty.delisted then result.yapdelisted = encode(delistedView()) end
   collectgarbage("collect")
   return result
 end
