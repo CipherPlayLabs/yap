@@ -1,0 +1,83 @@
+/*
+  The DAO UI's palette: Yap's, as full colours so a host can hand in any
+  colour syntax (`rgb(var(--x))`, hex, hsl). Override any `--yap-*` under the
+  class passed as `theme.className`. Light by default, `.dark` on an ancestor
+  (Yap puts it on <html>).
+*/
+:root {
+  --yap-background: hsl(36 45% 97%);
+  --yap-foreground: hsl(262 30% 14%);
+  --yap-card: hsl(0 0% 100%);
+  --yap-card-foreground: hsl(262 30% 14%);
+  --yap-popover: hsl(0 0% 100%);
+  --yap-popover-foreground: hsl(262 30% 14%);
+  --yap-primary: hsl(262 83% 58%);
+  --yap-primary-foreground: hsl(0 0% 100%);
+  --yap-secondary: hsl(262 70% 95%);
+  --yap-secondary-foreground: hsl(262 60% 32%);
+  --yap-muted: hsl(34 30% 92%);
+  --yap-muted-foreground: hsl(262 10% 42%);
+  --yap-accent: hsl(14 100% 94%);
+  --yap-accent-foreground: hsl(12 70% 38%);
+  --yap-destructive: hsl(0 72% 51%);
+  --yap-destructive-foreground: hsl(0 0% 100%);
+  --yap-border: hsl(32 25% 86%);
+  --yap-input: hsl(32 25% 82%);
+  --yap-ring: hsl(262 83% 58%);
+  --yap-coral: hsl(12 92% 63%);
+  --yap-yes: hsl(152 60% 40%);
+  --yap-no: hsl(12 88% 60%);
+  --yap-veto: hsl(340 75% 48%);
+  --yap-abstain: hsl(34 15% 62%);
+  --yap-radius: 1rem;
+}
+
+.dark {
+  --yap-background: hsl(262 22% 9%);
+  --yap-foreground: hsl(36 40% 94%);
+  --yap-card: hsl(262 20% 13%);
+  --yap-card-foreground: hsl(36 40% 94%);
+  --yap-popover: hsl(262 20% 13%);
+  --yap-popover-foreground: hsl(36 40% 94%);
+  --yap-primary: hsl(262 90% 70%);
+  --yap-primary-foreground: hsl(262 40% 10%);
+  --yap-secondary: hsl(262 25% 20%);
+  --yap-secondary-foreground: hsl(262 80% 88%);
+  --yap-muted: hsl(262 15% 18%);
+  --yap-muted-foreground: hsl(262 10% 66%);
+  --yap-accent: hsl(12 40% 20%);
+  --yap-accent-foreground: hsl(14 95% 78%);
+  --yap-destructive: hsl(0 70% 58%);
+  --yap-destructive-foreground: hsl(0 0% 100%);
+  --yap-border: hsl(262 15% 22%);
+  --yap-input: hsl(262 15% 26%);
+  --yap-ring: hsl(262 90% 70%);
+  --yap-coral: hsl(12 92% 66%);
+  --yap-yes: hsl(152 55% 50%);
+  --yap-no: hsl(12 90% 64%);
+  --yap-veto: hsl(340 80% 62%);
+  --yap-abstain: hsl(262 8% 50%);
+}
+
+/*
+  The part of Tailwind's preflight the DAO UI relies on, scoped and at zero
+  specificity, for hosts that build it without preflight. Any utility wins.
+*/
+:where(.yap-dao) :where(*, *::before, *::after) {
+  box-sizing: border-box; border-width: 0; border-style: solid; border-color: var(--yap-border);
+}
+:where(.yap-dao) :where(h1, h2, h3, h4, p, ol, ul, dl, dd, figure, fieldset, legend) { margin: 0; padding: 0; }
+:where(.yap-dao) :where(ol, ul) { list-style: none; }
+:where(.yap-dao) :where(h1, h2, h3, h4) { font-size: inherit; font-weight: inherit; }
+:where(.yap-dao) :where(table) { border-collapse: collapse; text-indent: 0; }
+:where(.yap-dao) :where(button, input, textarea, select) {
+  font: inherit; color: inherit; margin: 0; letter-spacing: inherit; background-color: transparent;
+}
+:where(.yap-dao) :where(button) { cursor: pointer; }
+/* One class, so it beats a host's own `.x :where(button) { border: 0 }` (which
+   resets the style too); a utility still wins on order or specificity. */
+.yap-dao :where(button) { border-style: solid; }
+:where(.yap-dao) :where(a) { color: inherit; text-decoration: inherit; }
+:where(.yap-dao) :where(svg) { display: block; vertical-align: middle; }
+:where(.yap-dao) :where(textarea) { resize: vertical; }
+:where(.yap-dao) .num { font-variant-numeric: tabular-nums; }

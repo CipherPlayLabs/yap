@@ -1,0 +1,17 @@
+{
+  "node": "https://public-hb.tylerw.ai",
+  "scheduler": "VitUfPcmi9KHbdvgx7SMCcRuj84M-btW_xYiIBwBnq0",
+  "launchpad": "mtCaB2RBwfAnQ6H3K6KVHF5UtXBf_oAw8JwRMv2IhY0",
+  "token": "eVSo99ahDeBMIkoT3DF396e8O9ZbcI8m1vsjE3RMRLA",
+  "legacyToken": "mPVlTwl_eqJ8OqX5yOMRrH2wO-XGo4wSevQsnKFRDDc",
+  "dao": "yAPk9HWQSPMOyMTgB6hGT_3Xy3sFCxas-w70aCJe-go",
+  "daoReference": "XXiIX3p0046Un4NmxtHCYAG7Yefa7BggOGnQbfq4yPE",
+  "admin": "DA9qhP25ZPz6MHIhO-7aNHDN3LsTAL7yCKYIkqr13Z8",
+  "devices": {
+    "launchpad": "lua-atomic@1.0",
+    "token": "lua-patch@1.0",
+    "legacyToken": "lua@5.3a",
+    "dao": "lua-patch@1.0"
+  },
+  "deployedAt": "2026-11-29T15:50:04.088Z"
+}

@@ -1,0 +1,18 @@
+{
+  "name": "@runerealm/ao",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    "./browser": "./src/lib/hyperbeam.ts",
+    "./client": "./src/client.ts",
+    "./wallet": "./src/lib/wallet.ts",
+    "./slot-settle": "./src/lib/slot-settle.mjs",
+    "./live": "./src/lib/live-heads.mjs",
+    "./shard-route": "./src/lib/shard-route.mjs",
+    "./spawn": "./src/spawn/spawn.ts"
+  },
+  "dependencies": {
+    "@dha-team/arbundles": "^1.0.4",
+    "vite-plugin-node-polyfills": "^0.28.0"
+  }
+}

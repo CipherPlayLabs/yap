@@ -1,0 +1,20 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* The palette is the DAO UI's (@runerealm/orderbook/dao-ui/theme.css, imported in main.tsx). */
+@layer base {
+  * { @apply border-border; }
+  html { color-scheme: light; }
+  html.dark { color-scheme: dark; }
+  body {
+    @apply bg-background text-foreground font-sans antialiased;
+    background-image: radial-gradient(color-mix(in srgb, var(--yap-primary) 7%, transparent) 1px, transparent 1px);
+    background-size: 22px 22px;
+  }
+  h1, h2, h3 { @apply font-display tracking-tight; }
+}
+
+@layer utilities {
+  .num { font-variant-numeric: tabular-nums; }
+}
