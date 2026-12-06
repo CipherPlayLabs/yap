@@ -32,7 +32,12 @@ local function suite(part)
   local SELF = "SELFdao" .. string.rep("s", 36)
   local HOUR = 3600 * 1000
 
-  local function sig(who) return { sig1 = { committer = who, alg = "rsa-pss-sha512" } } end
+  --- A real signature: every message its own id (fresh.lua refuses a repeat).
+  local signatures = 0
+  local function sig(who)
+    signatures = signatures + 1
+    return { ["sig" .. string.format("%d", signatures)] = { committer = who, alg = "rsa-pss-sha512" } }
+  end
 
   local function definition(tags)
     local def = { commitments = sig(OWNER), ["scheduler-location"] = SCHED }
