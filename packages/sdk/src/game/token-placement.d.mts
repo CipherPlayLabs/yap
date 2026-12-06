@@ -9,7 +9,6 @@ export interface TokenGraph {
     yap?: { token?: string; legacyToken?: string };
     pusd?: string;
     pusdLedger?: string;
-    pusdLedgers?: Array<{ id?: string }>;
   };
   protocolNodes?: { rng?: string; rugless?: string; yap?: string };
 }

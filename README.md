@@ -31,6 +31,12 @@ module from `contracts/`.
 | `packages/rune-ao`, `packages/sdk`, `packages/hypertoken`, `packages/analytics` | the slices of the HyperBEAM client, SDK and analytics the above use |
 | `vendor/AOS.wasm` | the aos Lua VM the offline launchpad suite runs on |
 
+Yap owns `src/`, `scripts/`, `contracts/chat.lua` and `contracts/yap.lua` (+ test).
+Everything else under `contracts/`, `packages/` and `vendor/`, plus
+`src/deployment.json`, is a verbatim copy of Paralith's monorepo, where this repo
+is the `products/yap` submodule; `backend/native/yap/sync.mjs` there keeps the
+copies current. Change those files in the monorepo, not here.
+
 ## Tests
 
 ```bash

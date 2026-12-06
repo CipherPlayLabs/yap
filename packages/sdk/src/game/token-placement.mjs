@@ -40,7 +40,7 @@ export function tokenPlacement(graph, token) {
   if (token === p.yap?.token) return { node: at.yap || market, shape: 'bucket' };
   if (token === p.yap?.legacyToken) return { node: at.yap || market, shape: 'map' };
   if (token === p.rune || Object.values(p.berries ?? {}).includes(token)) return { node: market, shape: 'bucket' };
-  if (token === p.pusd || token === p.pusdLedger || (p.pusdLedgers ?? []).some((ledger) => ledger?.id === token)) {
+  if (token === p.pusd || token === p.pusdLedger) {
     return { node: market, shape: 'bucket' };
   }
   return { node: market, shape: 'probe' };
