@@ -1,8 +1,8 @@
 /**
  * Which node to read a DAO from. A node that does not compute a process still
- * answers for it, with a stub at slot 0, so a link's `node` is checked against
- * the node that schedules the DAO and loses to it whenever it is behind. That
- * node is where the scheduler's own signed location record says it is.
+ * answers for it, with a stub at slot 0, and a node a link names may lie about
+ * anything. So only a TRUSTED node is asked which scheduler the DAO has; that
+ * scheduler's own signed location record says where the DAO is computed.
  */
 import { resolveLocation } from '../../../../../../packages/hypertoken/src/location.mjs';
 
@@ -23,15 +23,23 @@ async function slot(fetcher: Fetch, node: string, process: string): Promise<numb
 }
 
 /**
- * `node` when it is the DAO's home node, its scheduler is unknown, or it is at
- * least as current as the home node; otherwise the home node.
+ * The node to read from, and whether a trusted node vouches for it.
+ *
+ * A trusted `node` stands unless it is behind the DAO's home. Any other `node`
+ * is never asked about itself: it loses to the home a trusted node points at,
+ * and is returned (unvouched) only when no trusted node knows the DAO.
  */
-export async function computeNode(node: string, process: string, fetcher: Fetch = fetch): Promise<string> {
-  const scheduler = await field(fetcher, `${node}/${process}/scheduler`);
-  const home = scheduler ? (await resolveLocation(scheduler, { via: [node], fetch: fetcher as typeof fetch }))?.url : undefined;
-  if (!home || home === node) return node;
-  const [given, current] = await Promise.all([slot(fetcher, node, process), slot(fetcher, home, process)]);
-  if (given >= current) return node;
-  console.warn(`DAO ${process}: ${node} is at slot ${given}, its scheduler's node ${home} at ${current}; reading from ${home}.`);
-  return home;
+export async function computeNode(node: string, process: string, trusted: string[] = [node],
+  fetcher: Fetch = fetch): Promise<{ node: string; vouched: boolean }> {
+  const given = trusted.includes(node);
+  const asked = given ? [node, ...trusted.filter((t) => t !== node)] : trusted;
+  let scheduler: string | null = null;
+  for (const t of asked) if ((scheduler = await field(fetcher, `${t}/${process}/scheduler`))) break;
+  const home = scheduler ? (await resolveLocation(scheduler, { via: asked, fetch: fetcher as typeof fetch }))?.url : undefined;
+  if (!home) return { node, vouched: given };
+  if (home === node || !given) return { node: home, vouched: true };
+  const [at, current] = await Promise.all([slot(fetcher, node, process), slot(fetcher, home, process)]);
+  if (at >= current) return { node, vouched: true };
+  console.warn(`DAO ${process}: ${node} is at slot ${at}, its scheduler's node ${home} at ${current}; reading from ${home}.`);
+  return { node: home, vouched: true };
 }

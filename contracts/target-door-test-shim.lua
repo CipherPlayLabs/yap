@@ -75,6 +75,50 @@ local function testShimSign(msg)
   msg.commitments = { harness = { alg = "rsa-pss-sha512", committer = committer } }
 end
 
+--- What a real wallet client adds to a message it signs, for an unstamped
+--- wallet-signed body: `Signed-At` (the assignment time, when the suite named
+--- none), and a signature id derived from what is signed, as a real one is:
+--- two different messages have different ids, the same message has the same
+--- one (fresh.lua; and a contract that seeds randomness from the signature
+--- sees the same seed for the same message). An id the suite gave as 43
+--- characters, or one this already derived, is left alone.
+local function testShimWallet(msg, req)
+  if type(msg) ~= "table" or testShimFromProcess(msg) ~= nil then return end
+  local c = msg.commitments or msg.Commitments
+  if type(c) ~= "table" then return end
+  local named = false
+  for k in pairs(msg) do
+    if type(k) == "string" and (k:lower():gsub("[-_]", "")) == "signedat" then named = true end
+  end
+  local at = type(req) == "table" and (req.timestamp or req.Timestamp) or nil
+  if not named and at ~= nil then msg["signed-at"] = string.format("%d", math.tointeger(tonumber(at)) or 0) end
+  local rekeyed = {}
+  for id, s in pairs(c) do
+    local alg = type(s) == "table" and (s.type or s.alg) or nil
+    if type(id) == "string" and #id ~= 43 and id:sub(1, 4) ~= "sig:" and (alg == "rsa-pss-sha512"
+        or alg == "rsa-pss-sha256" or alg == "ed25519-sha512") then
+      rekeyed[#rekeyed + 1] = id
+    end
+  end
+  if #rekeyed == 0 then return end
+  table.sort(rekeyed)
+  local keys = {}
+  for k, v in pairs(msg) do
+    if type(k) == "string" and k ~= "commitments" and k ~= "Commitments" and type(v) ~= "table" then
+      keys[#keys + 1] = k
+    end
+  end
+  table.sort(keys)
+  local parts = { "for=" .. tostring(type(req) == "table" and req.process or "") }
+  for _, k in ipairs(keys) do parts[#parts + 1] = k .. "=" .. tostring(msg[k]) end
+  local content = table.concat(parts, "&")
+  for _, id in ipairs(rekeyed) do
+    local s = c[id]
+    c[id] = nil
+    c["sig:" .. tostring(s.committer) .. "|" .. id .. "|" .. content] = s
+  end
+end
+
 TestShimDeliveries = TestShimDeliveries or 0
 
 --- The scheduler's door for a local push, on a request the suite built bare.
@@ -172,6 +216,7 @@ for _, name in ipairs({ "compute", "PairCompute", "VaultCompute", "DaoCompute", 
       TargetDoorTestBase = base
       if inject then base["scheduler-location"] = TestSchedulerId end
       testShimSign(body)
+      testShimWallet(body, req)
       TestShimAdmit(req, testShimScheduler(base))
       -- NOT under pcall. A contract's compute ends in collectgarbage("collect"),
       -- and on Luerl a collect inside a pcall frame corrupts the state pcall

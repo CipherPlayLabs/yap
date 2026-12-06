@@ -111,19 +111,26 @@ export async function resolveLocations(addresses, { via = [], fetch, now, timeou
 /**
  * Every node a hypertoken root names, at the URL each one signed: the root's
  * attestors and its ledgers' schedulers (its published `bridgeinfo`), plus
- * `node` itself. One starting node is the only input; a root whose registry
- * cannot be read contributes nothing.
+ * the starting nodes themselves. `node` is asked first and each of `entry`
+ * after it, so one node being down never hides the rest. Entry nodes are
+ * places to ask, never trusted for where anything is: every location found
+ * is the node's own signed record. A root no entry can read contributes
+ * nothing.
  * @returns {Promise<{ ao: string, url: string }[]>}
  */
-export async function rootNodes(roots, { node, fetch: f = globalThis.fetch, now, timeoutMs } = {}) {
-  const start = cleanNode(node);
-  const own = await f(`${start}/~meta@1.0/info/address`).then((r) => (r.ok ? r.text() : ''), () => '');
+export async function rootNodes(roots, { node, entry = [], fetch: f = globalThis.fetch, now, timeoutMs } = {}) {
+  const starts = [...new Set([node, ...entry].filter(Boolean).map(cleanNode))];
+  const owns = await Promise.all(starts.map((s) => f(`${s}/~meta@1.0/info/address`)
+    .then((r) => (r.ok ? r.text() : ''), () => '').then((t) => t.trim())));
   const named = await Promise.all(roots.filter(Boolean).map(async (root) => {
-    const r = await readPublished(start, root, 'bridgeinfo', { fetch: f }).catch(() => null);
-    const v = r?.present && r.value && typeof r.value === 'object' ? r.value : {};
-    return [...(Array.isArray(v.attestors) ? v.attestors.map((a) => a?.ao) : []),
-      ...Object.values(v.ledgers ?? {}).map((l) => l?.scheduler)];
+    for (const s of starts) {
+      const r = await readPublished(s, root, 'bridgeinfo', { fetch: f }).catch(() => null);
+      const v = r?.present && r.value && typeof r.value === 'object' ? r.value : null;
+      if (v) return [...(Array.isArray(v.attestors) ? v.attestors.map((a) => a?.ao) : []),
+        ...Object.values(v.ledgers ?? {}).map((l) => l?.scheduler)];
+    }
+    return [];
   }));
-  const found = await resolveLocations([own.trim(), ...named.flat()], { via: [start], fetch: f, now, timeoutMs });
+  const found = await resolveLocations([...owns, ...named.flat()], { via: starts, fetch: f, now, timeoutMs });
   return [...found.values()].flatMap((l) => (l ? [{ ao: l.address, url: l.url }] : []));
 }

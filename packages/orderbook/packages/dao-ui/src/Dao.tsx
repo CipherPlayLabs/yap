@@ -42,6 +42,10 @@ export interface DaoProps {
   onConnect?: () => void;
   /** Extra controls in the DAO header. */
   actions?: ReactNode;
+  /** Not on the host's list of DAOs: name and admin are only what the DAO says. */
+  unverified?: boolean;
+  /** Why staking is refused (e.g. "Decimals mismatch"), shown on the Stake button. */
+  blocked?: string;
 }
 type Props = DaoProps;
 
@@ -131,7 +135,7 @@ export function Dao(outer: DaoProps) {
       <div className={cn("grid items-start gap-6", !props.compact && "lg:grid-cols-[360px_minmax(0,1fr)]")}>
         {(show('Stake') || show('Rules')) && <aside className="space-y-6">
           {show('Stake') && <Stake {...props} />}
-          {show('Rules') && <Rules info={info} />}
+          {show('Rules') && <Rules info={info} unverified={props.unverified} />}
         </aside>}
         <section className="order-first min-w-0 space-y-4 lg:order-none">
           {show('Proposals') && <>
@@ -175,7 +179,7 @@ function Stat({ label, value, sub, className }: { label: string; value: React.Re
   );
 }
 
-function DaoHeader({ snapshot, actions }: Props) {
+function DaoHeader({ snapshot, actions, unverified }: Props) {
   const { info } = snapshot;
   const units = (atoms: string) => formatUnits(atoms, info.Denomination, 2);
   return (
@@ -183,6 +187,7 @@ function DaoHeader({ snapshot, actions }: Props) {
       <div className="pointer-events-none absolute -right-10 -top-10 h-40 w-40 rounded-full bg-coral/25 blur-2xl" />
       <div className="relative flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
         <div className="min-w-0">
+          {unverified && <Badge variant="veto" className="mb-2"><AlertTriangle className="h-3 w-3" />Unverified DAO</Badge>}
           <h1 className="break-words text-3xl font-extrabold text-secondary-foreground [text-wrap:balance] sm:text-4xl">{info.Name}</h1>
           <Tooltip>
             <TooltipTrigger asChild>
@@ -215,7 +220,7 @@ function Rows({ rows }: { rows: Array<[string, React.ReactNode]> }) {
   );
 }
 
-function Stake({ snapshot, account, busy, client, run, onConnect }: Props) {
+function Stake({ snapshot, account, busy, client, run, onConnect, blocked }: Props) {
   const { info, stake, balance } = snapshot;
   const [amount, setAmount] = useState('');
   const [out, setOut] = useState('');
@@ -265,8 +270,8 @@ function Stake({ snapshot, account, busy, client, run, onConnect }: Props) {
             }}>
               <AmountInput value={amount} onChange={setAmount} ticker={info.Ticker} placeholder="0" label="Amount to stake"
                            onMax={balance !== null && BigInt(balance) > 0n ? () => setAmount(formatUnits(balance, info.Denomination, info.Denomination).replace(/,/g, '')) : undefined} />
-              <Button type="submit" size="lg" disabled={!!busy || staking === null || overWallet}>
-                {overWallet ? `Not enough ${info.Ticker}` : 'Stake'}
+              <Button type="submit" size="lg" disabled={!!busy || !!blocked || staking === null || overWallet}>
+                {blocked || (overWallet ? `Not enough ${info.Ticker}` : 'Stake')}
               </Button>
             </form>
           </TabsContent>
@@ -314,9 +319,11 @@ function AmountInput({ value, onChange, ticker, placeholder, label, onMax }: {
   );
 }
 
-function Rules({ info }: { info: DaoInfo }) {
+function Rules({ info, unverified }: { info: DaoInfo; unverified?: boolean }) {
   const units = (atoms: string) => `${formatUnits(atoms, info.Denomination)} ${info.Ticker}`;
+  const said = unverified ? ' (self-reported)' : '';
   const rows: Array<[string, string]> = [
+    ...(unverified ? [['Name (self-reported)', info.Name] as [string, string]] : []),
     ['Token', short(info.Token)],
     ['Propose with', `${units(info.ProposalThreshold)} + ${units(info.ProposalDeposit)} deposit`],
     ['Voting period', daoDuration(info.VotingPeriod)],
@@ -325,7 +332,7 @@ function Rules({ info }: { info: DaoInfo }) {
     ['Veto', info.VetoBps >= 10_000 ? 'Off' : `> ${bpsPercent(info.VetoBps)}`],
     ['Vetoed deposit', info.SlashRecipient === BURN_ADDRESS ? 'Burned' : short(info.SlashRecipient)],
     ['Unstake delay', daoDuration(info.UnstakeDelay)],
-    ['Admin', info.Admin ? short(info.Admin) : 'None'],
+    [`Admin${said}`, info.Admin ? short(info.Admin) : 'None'],
     ['Rules version', String(info.RulesVersion)],
   ];
   return (

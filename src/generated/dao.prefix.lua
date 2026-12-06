@@ -547,8 +547,8 @@ local Chat = (function()
 --- wallets that posted or reacted within the last GAP.
 ---
 --- A line publishes reaction COUNTS (`x = { fire = 3 }`), never who reacted.
---- Who reacted is kept only as a short hash per (wallet, reaction) in `v`,
---- which is state, not published, so a toggle can be undone exactly.
+--- Who reacted is kept as `<wallet>|<reaction>` in `v`, which is state, not
+--- published, so a toggle is undone by exactly the wallet that made it.
 ---
 --- Each operation takes (st, msg, ctx) and returns a reply table, or nil and
 --- why. ctx = { who, now, admin, room = fn(raw) -> canonical id | nil,
@@ -628,7 +628,7 @@ local function counts(line)
 end
 
 --- `{ <room>: [lines] }` for every non-empty room `keep(id)` accepts. Each
---- line is `{ id, a, m, at, r?, x? }`; the reaction hashes stay in state.
+--- line is `{ id, a, m, at, r?, x? }`; who reacted (`v`) stays in state.
 function Chat.view(st, keep)
   local out = jsonObject({})
   for id, room in pairs(st.rooms) do
@@ -654,13 +654,14 @@ local function paced(clock, who, now)
   return true
 end
 
---- A (wallet, reaction) pair as a number below 2^32: what `v` keeps instead
---- of a 43-character address. Addresses are hashes of keys, so nobody can
---- choose one that collides with somebody else's entry.
-local function reactionHash(who, kind)
-  local h, text = 0, who .. "|" .. kind
-  for i = 1, #text do h = (h * 31 + string.byte(text, i)) % 4294967291 end
-  return h
+--- A (wallet, reaction) pair as `v` keeps it: the whole address, so two
+--- wallets are never one entry. `v` once held a 32-bit hash of this string
+--- instead, which a wallet could be ground to collide with (two adjacent
+--- address characters trade 1 for 31 with no search at all); those numeric
+--- entries still count and still fill the line, but no wallet can match one,
+--- so nobody can take one back.
+local function reactionKey(who, kind)
+  return who .. "|" .. kind
 end
 
 local function openRoom(st, id, ctx)
@@ -722,13 +723,13 @@ function Chat.post(st, msg, ctx)
 end
 
 --- A line written before counts kept `x.kind` as a list of wallets: turn it
---- into counts and hashes once, the first time it is reacted to again.
+--- into counts and `v` entries once, the first time it is reacted to again.
 local function upgrade(line)
   if type(line.v) ~= "table" then line.v = {} end
   if type(line.x) ~= "table" then return end
   for kind, value in pairs(line.x) do
     if type(value) == "table" then
-      for _, voter in ipairs(value) do line.v[#line.v + 1] = reactionHash(tostring(voter), kind) end
+      for _, voter in ipairs(value) do line.v[#line.v + 1] = reactionKey(tostring(voter), kind) end
       line.x[kind] = #value
     end
   end
@@ -750,8 +751,8 @@ function Chat.react(st, msg, ctx)
   local kind = word(tag(msg, "Reaction"))
   if not kind or not REACTIONS[kind] then return nil, "Reaction is up, down, fire, laugh or eyes" end
   upgrade(line)
-  local hash, at = reactionHash(who, kind), nil
-  for i, seen in ipairs(line.v) do if int(seen, -1) == hash then at = i end end
+  local key, at = reactionKey(who, kind), nil
+  for i, seen in ipairs(line.v) do if seen == key then at = i end end
   if not at and #line.v >= Chat.REACTIONS_KEPT then
     if #line.v == 0 then line.v = nil end
     return nil, "That line has all the reactions it can take"
@@ -766,7 +767,7 @@ function Chat.react(st, msg, ctx)
     table.remove(line.v, at)
     n = n - 1
   else
-    line.v[#line.v + 1] = hash
+    line.v[#line.v + 1] = key
     n = n + 1
   end
   line.x[kind] = n > 0 and n or nil
@@ -874,9 +875,11 @@ local EXEC_TAGS_MAX, EXEC_NAME_MAX, EXEC_VALUE_MAX, EXEC_TEXT_MAX = 16, 64, 512,
 --- remain in the message log; the state that every slot carries stays bounded.
 local CLOSED_KEPT = 50
 local QUARANTINE_KEPT = 100
---- Credit-Notice references remembered for replay protection. Older ones are
---- forgotten lowest sequence first, and every reference at or below the
---- highest forgotten sequence (`creditFloor`) is a replay from then on.
+--- Credit-Notice references remembered for replay protection, in all. When
+--- there are more, the sender holding the most loses its lowest one, and every
+--- reference of THAT sender at or below it is a replay from then on
+--- (`creditFloors[sender]`). One sender's deposits never move another's floor,
+--- so nobody can push a stranger's late notice under it by depositing a lot.
 local CREDITS_KEPT = 256
 --- Opening a proposal needs at least this share of all active stake, whatever
 --- Proposal-Threshold says: otherwise Max-Active-Proposals wallets holding one
@@ -1359,6 +1362,128 @@ local function actor(msg, base)
   return signed
 end
 
+-- BEGIN fresh (backend/native/fresh.lua, verbatim; checked by fresh.test.mjs)
+local Fresh = (function()
+--- fresh.lua -- a wallet's signed message counts once, and only near the time
+--- it says it was signed.
+---
+--- Anyone can read a signed message off a process's public schedule and post
+--- the same bytes again. Our scheduler refuses a second copy (it assigns a
+--- signed message at most once per process), but a contract must not depend on
+--- the node it happens to run on. So a message that a WALLET's signature makes
+--- count carries `Signed-At` (unix milliseconds, signed like every tag), and:
+---
+---   * it is refused when Signed-At is more than WINDOW away from the
+---     scheduler's assignment time, either way;
+---   * the ids of the signatures honoured are remembered until that window
+---     closes for them, and a remembered id is refused.
+---
+--- A message counts once whatever its outcome: a refused action is spent too,
+--- or a copy could succeed later, once the state let it.
+---
+--- Memory is bounded by time, not by a count: an id is dropped once no copy of
+--- it could pass the window. Process pushes are their scheduler's word and are
+--- never checked here.
+---
+--- Copied verbatim between BEGIN/END fresh markers into each contract that uses
+--- it (checked by fresh.test.mjs). Loaded as `(function() <this file> end)()`;
+--- returns a table. ASCII only; Luerl-safe: no goto, no table.move, every
+--- number narrowed.
+
+local F = {}
+
+F.WINDOW = 15 * 60 * 1000
+
+local SIG = { ["rsa-pss-sha512"] = true, ["rsa-pss-sha256"] = true, ["ed25519-sha512"] = true }
+
+local function int(v)
+  if type(v) == "number" then return math.tointeger(v) end
+  if type(v) == "string" and v:match("^%d+$") and #v <= 15 then return math.tointeger(tonumber(v)) end
+  return nil
+end
+
+--- Signed-At by folded name (`signed-at`, `Signed_At`, `SignedAt`); two
+--- spellings that disagree are none.
+local function signedAt(msg)
+  local found = nil
+  for k, v in pairs(msg) do
+    if type(k) == "string" and (k:lower():gsub("[-_]", "")) == "signedat" then
+      if found ~= nil and found ~= v then return nil end
+      found = v
+    end
+  end
+  return int(found)
+end
+
+--- The ids of a body's real signatures.
+local function signatureIds(msg)
+  local out = {}
+  local c = msg.commitments or msg.Commitments
+  if type(c) ~= "table" then return out end
+  for id, s in pairs(c) do
+    if type(id) == "string" and type(s) == "table" and s.committer and SIG[s.type or s.alg] then
+      out[#out + 1] = id
+    end
+  end
+  return out
+end
+
+--- A book of honoured ids: `{ ids = { [id] = expiry }, count = n }`, kept in
+--- the contract's state so a restore brings it back. Cheap when it is one.
+function F.book(b)
+  if type(b) == "table" and type(b.ids) == "table" and math.type(b.count) == "integer" then return b end
+  if type(b) ~= "table" then b = {} end
+  b.ids = type(b.ids) == "table" and b.ids or {}
+  local n = 0
+  for id, expiry in pairs(b.ids) do
+    b.ids[id] = int(expiry) or 0
+    n = n + 1
+  end
+  b.count = n
+  return b
+end
+
+local Last, LastNow, LastOk, LastWhy = nil, nil, nil, nil
+
+local function judge(book, msg, now)
+  if type(msg) ~= "table" then return nil, "Not signed" end
+  now = int(now)
+  if not now then return nil, "The assignment carries no time" end
+  local at = signedAt(msg)
+  if not at then return nil, "Signed-At (unix milliseconds) is required" end
+  if now - at > F.WINDOW or at - now > F.WINDOW then
+    return nil, "Signed-At is more than 15 minutes from now; check the clock"
+  end
+  local ids = signatureIds(msg)
+  if #ids == 0 then return nil, "Not signed" end
+  local expired = {}
+  for id, expiry in pairs(book.ids) do
+    if expiry < now then expired[#expired + 1] = id end
+  end
+  for _, id in ipairs(expired) do book.ids[id] = nil end
+  book.count = book.count - #expired
+  for _, id in ipairs(ids) do
+    if book.ids[id] then return nil, "This signed message was already processed" end
+  end
+  for _, id in ipairs(ids) do
+    book.ids[id] = at + F.WINDOW
+    book.count = book.count + 1
+  end
+  return true
+end
+
+--- Honour `msg` at assignment time `now`: true, or nil and why. Asking again
+--- about the same body at the same time (one slot) gives the same answer.
+function F.accept(book, msg, now)
+  if msg ~= nil and Last == msg and LastNow == now then return LastOk, LastWhy end
+  local ok, why = judge(book, msg, now)
+  Last, LastNow, LastOk, LastWhy = msg, now, ok, why
+  return ok, why
+end
+
+return F
+end)()
+-- END fresh
 -- State ------------------------------------------------------------------------
 
 --- ALL state lives in this one global so a checkpoint is one encode.
@@ -1385,6 +1510,7 @@ local function S()
   s.proposalSeq = int(s.proposalSeq, 0)
   s.credits = type(s.credits) == "table" and s.credits or {}
   s.creditFloor = int(s.creditFloor, 0)
+  s.creditFloors = type(s.creditFloors) == "table" and s.creditFloors or {}
   if int(s.creditCount, nil) == nil then
     local n = 0
     for _ in pairs(s.credits) do n = n + 1 end
@@ -1400,6 +1526,8 @@ local function S()
   s.slashed = int(s.slashed, 0)
   s.slashQueue = type(s.slashQueue) == "table" and s.slashQueue or {}
   s.chat = Chat.state(s.chat)
+  s.fresh = Fresh.book(s.fresh)
+  s.tokenSequenced = s.tokenSequenced == true
   return s
 end
 
@@ -1780,6 +1908,7 @@ local function infoView()
     Stakers = s.stakerCount,
     Proposals = s.proposalSeq, OpenProposals = #s.openIds,
     PendingPayouts = pending,
+    TokenSequenced = s.tokenSequenced,
     Quarantined = #s.quarantine,
     Configured = s.configured == true,
     Problem = s.configProblem,
@@ -1913,6 +2042,18 @@ local function releaseDue(address)
   return paid
 end
 
+--- The token says, on a notice it sends here, that it pays each
+--- X-Transfer-Sequence once. Only the token writes un-prefixed tags on its own
+--- notices (a sender can add `X-` tags only), and only the admitted token's
+--- notices reach this, so this is the token's own word.
+local function noteProtocol(msg)
+  local s = S()
+  if s.tokenSequenced or word(tag(msg, "Transfer-Protocol")) ~= "sequencedv1" then return end
+  s.tokenSequenced = true
+  markState()
+  Dirty.info = true
+end
+
 -- Handlers -----------------------------------------------------------------------
 
 local H = {}
@@ -1931,27 +2072,39 @@ H["Credit-Notice"] = function(base, msg)
     if from then s.ignored = s.ignored + 1; markState() end
     return fail(base, from and "This DAO accepts only " .. s.config.token or "Not authorised")
   end
+  noteProtocol(msg)
   local reference = tag(msg, "Reference") or tag(msg, "Id")
   if type(reference) ~= "string" then return fail(base, "Credit-Notice carries no Reference") end
+  local sender = tag(msg, "Sender")
+  local owner = type(sender) == "string" and sender or ""
   -- A sequenced-v1 token names each transfer `t<n>`, n only going up.
+  -- `creditFloor` is the one shared floor DAOs kept before per-sender floors;
+  -- it never moves again, and a restore keeps it.
   local seq = int(reference:match("^%a*(%d+)$"), nil)
-  if s.credits[reference] or (seq and seq <= s.creditFloor) then
+  if s.credits[reference] or (seq and (seq <= s.creditFloor or seq <= int(s.creditFloors[owner], 0))) then
     return reply(base, { staked = "unchanged", reference = reference })
   end
-  s.credits[reference] = seq or 0
+  s.credits[reference] = { n = seq or 0, s = owner }
   s.creditCount = s.creditCount + 1
   while s.creditCount > CREDITS_KEPT do
-    local lowest, low = nil, nil
-    for ref, n in pairs(s.credits) do
-      n = int(n, 0)
-      if low == nil or n < low or (n == low and ref < lowest) then lowest, low = ref, n end
+    local held = {}
+    for _, row in pairs(s.credits) do
+      local who = type(row) == "table" and tostring(row.s or "") or ""
+      held[who] = (held[who] or 0) + 1
+    end
+    local lowest, low, top = nil, nil, nil
+    for ref, row in pairs(s.credits) do
+      local who = type(row) == "table" and tostring(row.s or "") or ""
+      local n = int(type(row) == "table" and row.n or row, 0)
+      local better = top == nil or held[who] > held[top]
+        or (held[who] == held[top] and (n < low or (n == low and ref < lowest)))
+      if better then lowest, low, top = ref, n, who end
     end
     s.credits[lowest] = nil
     s.creditCount = s.creditCount - 1
-    s.creditFloor = math.max(s.creditFloor, low)
+    s.creditFloors[top] = math.max(int(s.creditFloors[top], 0), low)
   end
   markState()
-  local sender = tag(msg, "Sender")
   local amount, why = quantity(tag(msg, "Quantity"))
   if not seq and amount then why = "Reference is not a transfer sequence" end
   if not validId(sender) or not amount or not seq then
@@ -1973,6 +2126,7 @@ end
 H["Debit-Notice"] = function(base, msg)
   local s = S()
   if sourceProcess(msg, base) ~= s.config.token then return fail(base, "Not authorised") end
+  noteProtocol(msg)
   local id = tag(msg, "X-Reference")
   local row = id and s.payouts[id]
   if not row then return reply(base, { payout = "unchanged" }) end
@@ -2026,15 +2180,16 @@ H["Withdraw"] = function(base, msg)
   return reply(base, { withdrawn = asString(amount), payout = paid.id })
 end
 
---- Re-emit a payout the token has not confirmed. Only its recipient may ask:
---- a sequenced token pays a sequence once, but an unsequenced one would pay
---- every resend out of other stakers' tokens. The burn address signs nothing,
---- so its payouts (slashed deposits) may be resent by anyone.
+--- Re-emit a payout the token has not confirmed, with the SAME sequence.
+--- Only once the token has said, on a notice of its own, that it pays a
+--- sequence once (`tokenSequenced`): an unsequenced token would pay every
+--- resend out of other stakers' tokens. Then anyone may ask, so a payout nobody
+--- pushed can never hold the payout window shut.
 H["Resend-Payout"] = function(base, msg)
   local row = S().payouts[tag(msg, "Payout") or ""]
   if not row then return fail(base, "No such pending payout") end
-  if row.account ~= BURN_ADDRESS and actor(msg, base) ~= row.account then
-    return fail(base, "Only the payout's recipient can resend it")
+  if not S().tokenSequenced then
+    return fail(base, "The token has not shown it pays a sequence once (sequenced-v1), so a payout cannot be resent")
   end
   emit("payout", transferOut(row))
   return reply(base, { payout = row.id, resent = true })
@@ -2230,11 +2385,17 @@ H["React"] = chat(Chat.react)
 -- No chat removal: the log is permanent, so moderation is the UI's to hide.
 
 --- The revision of the last checkpoint this VM published. A forced checkpoint
---- of state that has not changed since is a no-op, so nobody can make every
---- message encode the whole state.
+--- of state that has not changed since is a no-op.
 local LastCheckpoint = nil
 
-H["Checkpoint"] = function(base)
+--- A forced checkpoint encodes the whole state, so only the node that runs
+--- this DAO -- its scheduler's own signature -- may ask for one (before it
+--- moves or restarts the VM). Anyone else could make every second message
+--- encode everything by changing a little state between two of them.
+H["Checkpoint"] = function(base, msg)
+  if not pushed(msg) and provenSigner(msg) ~= schedulerAddress(base) then
+    return fail(base, "Only this DAO's scheduler can force a checkpoint")
+  end
   local revision = S().revision
   if LastCheckpoint == revision and not Dirty.state then
     return reply(base, { checkpoint = false, revision = asString(revision) })
@@ -2306,10 +2467,22 @@ function DaoCompute(base, req)
   S()
   local configProblem = configure(base, req)
 
+  -- A wallet's signed message counts once, near the time it was signed
+  -- (fresh.lua). Pushes are their scheduler's word; the scheduler's own
+  -- signature names nobody here.
+  local stale = nil
+  local signer = not pushed(msg) and provenSigner(msg) or nil
+  if signer and signer ~= schedulerAddress(base) then
+    local fresh, why = Fresh.accept(S().fresh, msg, Now)
+    if fresh then markState() else stale = why end
+  end
+
   local action = tag(msg, "Action") or "none"
   local handler = resolveHandler(action)
   local result
-  if not handler then
+  if stale then
+    result = fail(base, stale)
+  elseif not handler then
     local names = {}
     for name in pairs(H) do names[#names + 1] = name end
     table.sort(names)

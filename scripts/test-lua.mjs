@@ -38,12 +38,16 @@ function yappatchtest()
     for _, patch in ipairs(res.patches or {}) do p[patch.path] = patch.value end
     return p
   end
-  local signed = function(who, tags)
-    local b = { commitments = { c = { committer = who, alg = "rsa-pss-sha512", committed = { "target" } } }, target = "${PAD}" }
+  -- As a client signs: an id of its own, and Signed-At (fresh.lua).
+  local n = 0
+  local signed = function(who, tags, at)
+    n = n + 1
+    local b = { commitments = { ["c" .. n] = { committer = who, alg = "rsa-pss-sha512", committed = { "target" } } },
+      target = "${PAD}", ["signed-at"] = tostring(at) }
     for k, v in pairs(tags) do b[k] = v end
     return b
   end
-  local res = compute({ body = signed("${OWNER}", { Action = "Info" }), process = "${PAD}", slot = 0, timestamp = 1 })
+  local res = compute({ body = signed("${OWNER}", { Action = "Info" }, 1), process = "${PAD}", slot = 0, timestamp = 1 })
   local p = paths(res)
   ok("slot 0 patches /yapinfo", type(p["/yapinfo"]) == "string" and p["/yapinfo"]:find('"Daos":0', 1, true) ~= nil, p["/yapinfo"])
   local all = true
@@ -51,15 +55,15 @@ function yappatchtest()
   ok("slot 0 patches all 16 buckets", all)
   ok("the bootstrap names the reference", p["/yapinfo"]:find('"Reference":"${REF}"', 1, true) ~= nil, p["/yapinfo"])
   ok("the reply is published in the replies ring", type(p["/replies-0"]) == "string", p["/replies-0"])
-  res = compute({ body = signed("${OWNER}", { Action = "Register", Dao = "yapshort" }), process = "${PAD}", slot = 1, timestamp = 2 })
+  res = compute({ body = signed("${OWNER}", { Action = "Register", Dao = "yapshort" }, 2), process = "${PAD}", slot = 1, timestamp = 2 })
   p = paths(res)
   ok("a refused Register patches no state", p["/yapinfo"] == nil and p["/daos-0"] == nil)
   ok("its error is the reply", res.results.output.data == '{"error":"Dao must be a 43-character process id"}', res.results.output.data)
-  res = compute({ body = signed("${OWNER}", { Action = "Gov.Set-Dao", Dao = "${REF}" }), process = "${PAD}", slot = 2, timestamp = 3 })
+  res = compute({ body = signed("${OWNER}", { Action = "Gov.Set-Dao", Dao = "${REF}" }, 3), process = "${PAD}", slot = 2, timestamp = 3 })
   p = paths(res)
   ok("Gov.Set-Dao from the bootstrap owner republishes yapinfo", type(p["/yapinfo"]) == "string"
     and p["/yapinfo"]:find('"dao":"${REF}"', 1, true) ~= nil, p["/yapinfo"])
-  res = compute({ body = signed("${OWNER}", { Action = "Info" }), process = "${PAD}", slot = 9, timestamp = 4 })
+  res = compute({ body = signed("${OWNER}", { Action = "Info" }, 4), process = "${PAD}", slot = 9, timestamp = 4 })
   ok("a later slot on a live VM still answers", res.results.output.data:find('"Standard":"yap-launchpad/1"', 1, true) ~= nil)
   out[#out + 1] = string.format("%d passed, %d failed", passed, failed)
   return table.concat(out, "\\n")

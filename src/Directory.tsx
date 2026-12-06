@@ -20,7 +20,9 @@ const TRIES = 3;
 type Load<T> = T | 'loading' | 'failed';
 const search = (query: string) => (r: DaoRef) => matchesSearch(query, { id: r.dao, name: r.name, ticker: r.ticker });
 
-export function Directory({ node: current, onOpen }: { node: string; onOpen: (node: string, dao: string) => void }) {
+export function Directory({ node: current, trusted, onOpen }: {
+  node: string; trusted: string[]; onOpen: (node: string, dao: string) => void;
+}) {
   const [info, setInfo] = useState<Load<YapInfo | null>>(LAUNCHPAD ? 'loading' : null);
   const [listed, setListed] = useState<Load<Listed[]>>(LAUNCHPAD ? 'loading' : []);
   const [shown, setShown] = useState(PAGE);
@@ -56,8 +58,10 @@ export function Directory({ node: current, onOpen }: { node: string; onOpen: (no
       .map((r) => ({ node, dao: r.id, name: r.name, ticker: r.ticker })), [listed, featuredAll, node]);
   const featured = useMemo(() => featuredAll.filter(search(query)), [featuredAll, query]);
   const all = useMemo(() => allRows.filter(search(query)), [allRows, query]);
-  const mine = useMemo(() => recent().filter((r) => !featuredAll.some((f) => f.dao === r.dao)).filter(search(query)),
-    [featuredAll, query]);
+  // Only DAOs opened on a trusted node: a tile reads its node, and a link's node is never kept.
+  const trustKey = trusted.join(' ');
+  const mine = useMemo(() => recent().filter((r) => trusted.includes(r.node))
+    .filter((r) => !featuredAll.some((f) => f.dao === r.dao)).filter(search(query)), [featuredAll, query, trustKey]);
   const loading = info === 'loading' || listed === 'loading';
   const failed = info === 'failed' || listed === 'failed';
   const none = !!query.trim() && !loading && featured.length + all.length + mine.length === 0;

@@ -1,6 +1,6 @@
 /** ANS-104 data items, verified in a browser or Node: RSA-PSS by WebCrypto,
  * Ed25519 by @noble/curves (not every browser's WebCrypto has it). */
-import { ed25519 } from '@noble/curves/ed25519';
+import { ed25519 } from '@noble/curves/ed25519.js';
 
 const utf8 = new TextEncoder();
 export const b64uDecode = value => Uint8Array.from(atob(value.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));

@@ -5,7 +5,7 @@
  */
 import { createAoClient } from '@runerealm/ao/client';
 import deployment from '@/deployment.json';
-import { readInfo, readListed, type Listed, type YapInfo } from '@/lib/launchpad';
+import { readInfo, readListed, readRegistered, type Listed, type YapInfo } from '@/lib/launchpad';
 
 export interface DaoRef { node: string; dao: string; name?: string; ticker?: string }
 
@@ -27,6 +27,12 @@ export function loadInfo(): Promise<YapInfo | null> {
 export function loadListed(): Promise<Listed[]> {
   const client = launchpad();
   return client ? readListed((key) => client.readJSON<unknown>(key)) : Promise.resolve([]);
+}
+
+/** Whether the launchpad lists `dao`; false before the first deploy or when it cannot be read. */
+export function loadRegistered(dao: string): Promise<boolean> {
+  const client = launchpad();
+  return client ? readRegistered((key) => client.readJSON<unknown>(key), dao).catch(() => false) : Promise.resolve(false);
 }
 
 const KEY = 'yap-recent';

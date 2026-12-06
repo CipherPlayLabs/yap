@@ -87,6 +87,14 @@ export async function readDirectory(read: Reader): Promise<Directory | null> {
   return info ? { info, listed: await readListed(read) } : null;
 }
 
+/** Whether the launchpad lists a DAO: registered (its one bucket) or featured. */
+export async function readRegistered(read: Reader, dao: string): Promise<boolean> {
+  if (!ID.test(dao)) return false;
+  const bucket = bucketOf(dao);
+  const [raw, info] = await Promise.all([read(`daos-${bucket}`), readInfo(read)]);
+  return parseBucket(raw, bucket).some((r) => r.id === dao) || !!info?.Featured.some((f) => f.dao === dao);
+}
+
 /**
  * Whether a DAO matches a directory search: name or ticker contains it, or the
  * id starts with it. Every id starts with the vanity prefix, so an id needs 5+.

@@ -137,9 +137,14 @@ function yaptest()
     local okd, value = pcall(json.decode, data or "null")
     return okd and value or nil, data
   end
+  --- A wallet's message as a real client signs it: an id of its own, and
+  --- `Signed-At` for the slot it is about to land in (fresh.lua).
+  local signatures = 0
   local function signed(who, tags, target)
-    local body = { commitments = { c1 = { committer = who, alg = "rsa-pss-sha512", committed = { "target" } } },
-      target = target or PAD }
+    signatures = signatures + 1
+    local id = "c" .. string.format("%d", signatures)
+    local body = { commitments = { [id] = { committer = who, alg = "rsa-pss-sha512", committed = { "target" } } },
+      target = target or PAD, ["signed-at"] = string.format("%d", clock + 1000) }
     for k, v in pairs(tags) do body[k] = v end
     return body
   end
@@ -234,7 +239,7 @@ function yaptest()
     target = PAD, Action = "Register", Dao = D })
   ok("an hmac commitment is no signature", errOf(r) == "Refused: not signed", errOf(r))
   r = run(PAD, { commitments = { h = { committer = ALICE, type = "rsa-pss-sha512", committed = { "target" } } },
-    target = PAD, Action = "Register", Dao = D })
+    target = PAD, Action = "Register", Dao = D, ["signed-at"] = string.format("%d", clock + 1000) })
   ok("a node's commitment spelled `type` (no `alg`) is a real signature", not errOf(r), errOf(r))
   D = dao(id("yap"))
   r = push(OUTSIDER, { Action = "Register", Dao = D })
@@ -310,6 +315,14 @@ function yaptest()
     "The DAO is not scheduled by the launchpad's scheduler")
   refuses("routing to another scheduler is refused", { scheduler = OTHERSCHED },
     "The DAO is routed to another scheduler")
+  -- A `scheduler` that is not a string is still a `scheduler`: presence comes
+  -- from the key listing, not from whether the value read as text.
+  refuses("a list under scheduler is refused, not read as absent", { scheduler = { OTHERSCHED, SCHED } },
+    "The DAO's spawn key scheduler is not text")
+  refuses("a nested message under scheduler is refused", { scheduler = { device = "scheduler@1.0", location = OTHERSCHED } },
+    "The DAO's spawn key scheduler is not text")
+  refuses("a list under any key the launchpad reads is refused", { ["dao-denomination"] = { "6" } },
+    "The DAO's spawn key dao-denomination is not text")
   refuses("a non-process device is refused", { device = "wasm-64@1.0" },
     "The DAO is not a plain process@1.0 on scheduler@1.0")
   refuses("a different scheduler device is refused", { ["scheduler-device"] = "arweave-scheduler@1.0" },
@@ -348,6 +361,23 @@ function yaptest()
     { ["max-active-proposals"] = "2", ["max-proposals-per-proposer"] = "3" },
     "max-proposals-per-proposer cannot exceed max-active-proposals")
   refuses("a bad Slash-Recipient is refused", { ["slash-recipient"] = "burn" },
+    "Slash-Recipient must be a 43-character address")
+
+  -- The token's own spawn message, when it declares its decimals
+  -- (token.lua's Token-Denomination), must agree with Dao-Denomination.
+  local function token(denomination)
+    local pid = id("TOK")
+    procs[pid] = { module = "-- a token", definition = { ["token-denomination"] = denomination } }
+    return pid
+  end
+  refuses("decimals that differ from the token's Token-Denomination are refused",
+    { ["dao-token"] = token("8") }, "Dao-Denomination does not match the token's Token-Denomination")
+  refuses("an absent Dao-Denomination (0) against a 6-decimal token is refused",
+    { ["dao-token"] = token("6"), ["dao-denomination"] = false },
+    "Dao-Denomination does not match the token's Token-Denomination")
+  refuses("a token whose Token-Denomination is not 0 to 18 is refused",
+    { ["dao-token"] = token("6.0") }, "Dao-Denomination does not match the token's Token-Denomination")
+  refuses("matching decimals pass to the next rule", { ["dao-token"] = token("6"), ["slash-recipient"] = "burn" },
     "Slash-Recipient must be a 43-character address")
   ok("no refusal changed the directory", has(pub("yapinfo"), '"Daos":3'), pub("yapinfo"))
 
@@ -390,6 +420,27 @@ function yaptest()
     has(raw, '"Name":"Yap DAO"') and has(raw, '"Position":1') and has(raw, '"Featured":1'), raw)
   ok("yapinfo publishes the featured list",
     has(pub("yapinfo"), '"Featured":[{"dao":"' .. YAPDAO .. '","name":"Yap DAO"}]'), pub("yapinfo"))
+  -- The owner's word counts once, near when it was signed (fresh.lua): anyone
+  -- can read an old Admin message off the schedule and post the same bytes.
+  local unfeature = signed(ADMIN, { Action = "Admin.Unfeature", Dao = YAPDAO })
+  r, raw = run(PAD, unfeature)
+  ok("the wallet unfeatures", has(raw, '"Featured":0'), raw)
+  send(ADMIN, { Action = "Admin.Feature", Dao = YAPDAO })
+  r, raw = run(PAD, unfeature)
+  ok("posting that Unfeature again is refused, and the DAO stays featured",
+    raw == '{"error":"This signed message was already processed"}'
+      and has(pub("yapinfo"), '"Featured":[{"dao":"' .. YAPDAO .. '","name":"Yap DAO"}]'), raw)
+  local old = signed(ADMIN, { Action = "Admin.Unfeature", Dao = YAPDAO })
+  old["signed-at"] = string.format("%d", clock - 15 * 60 * 1000)
+  r, raw = run(PAD, old)
+  ok("an owner message signed more than 15 minutes ago is refused",
+    raw == '{"error":"Signed-At is more than 15 minutes from now; check the clock"}', raw)
+  local undated = signed(BOB, { Action = "Register", Dao = dao(id("yap")) })
+  undated["signed-at"] = nil
+  r, raw = run(PAD, undated)
+  ok("a wallet message without Signed-At is refused",
+    raw == '{"error":"Signed-At (unix milliseconds) is required"}', raw)
+
   r = send(ADMIN, { Action = "Admin.Feature", Dao = RNGDAO })
   ok("an unregistered DAO needs a Name", errOf(r) == "Name must be 1 to 64 bytes of text", errOf(r))
   r, raw = send(ADMIN, { Action = "Admin.Feature", Dao = RNGDAO, Name = "RNG DAO", Position = "1" })
@@ -516,8 +567,14 @@ function yaptest()
   ok("delisting also unfeatures", not has(pub("yapinfo"), FROG), pub("yapinfo"))
   r = push(YAPDAO, { Action = "Admin.Delist", Dao = FROG })
   ok("delisting twice is refused", errOf(r) == "Not registered", errOf(r))
+  ok("the delisted id is published, and counted in yapinfo",
+    pub("yapdelisted") == '["' .. FROG .. '"]' and has(pub("yapinfo"), '"Delisted":1'), pub("yapdelisted"))
   r, raw = send(ALICE, { Action = "Register", Dao = FROG })
-  ok("a delisted DAO may register again, under a new number (never reused)", has(raw, '"N":4'), raw)
+  ok("a delisted DAO cannot register again", errOf(r) == "Delisted: this DAO cannot register again"
+    and has(pub("yapinfo"), '"Daos":2') and not has(bucket(FROG), FROG), raw)
+  local D4 = dao(id("yap"))
+  r, raw = send(ALICE, { Action = "Register", Dao = D4 })
+  ok("the next DAO takes a new number (never reused)", has(raw, '"N":4'), raw)
 
   -- Restore: a VM that wakes without its globals -----------------------------------
   local before = pub("yapinfo")
@@ -531,14 +588,34 @@ function yaptest()
   ok("Info changes nothing", pub("yapinfo") == before, pub("yapinfo"))
   r = send(ADMIN, { Action = "Admin.Feature", Dao = FROG })
   ok("a cold VM does not re-arm a renounced wallet", errOf(r) == "Not authorised", errOf(r))
-  r = send(BOB, { Action = "Register", Dao = FROG })
+  r = send(BOB, { Action = "Register", Dao = D4 })
   ok("a cold VM still knows what is registered", errOf(r) == "Already registered", errOf(r))
+  r = send(BOB, { Action = "Register", Dao = FROG })
+  ok("a cold VM keeps the delisted list: restore never un-delists",
+    errOf(r) == "Delisted: this DAO cannot register again" and has(pub("yapinfo"), '"Delisted":1'), errOf(r))
   local D5 = dao(id("yap"))
   r, raw = send(BOB, { Action = "Register", Dao = D5 })
   ok("a cold VM numbers on from where it was", has(raw, '"N":5'), raw)
 
-  local saveBucket = bucket(FROG)
-  local key = "daos-" .. string.format("%d", bucketOf(FROG))
+  -- The delisted list must be whole: an empty or missing list under a yapinfo
+  -- that counts one would un-delist, so it refuses instead.
+  local savedDelisted = pub("yapdelisted")
+  for _, case in ipairs({
+    { "[]", "The delisted list is incomplete" },
+    { false, "The delisted list is incomplete" },
+    { "{not json", "The delisted list is unreadable" },
+    { '["' .. FROG .. '","' .. FROG .. '"]', "The delisted list is malformed" },
+  }) do
+    pads[PAD].base.yapdelisted = case[1] or nil
+    pads[PAD].state, pads[PAD].gov = nil, FRESHGOV()
+    r = send(ALICE, { Action = "Register", Dao = FROG })
+    ok("a cold VM with the delisted list " .. tostring(case[1]) .. " refuses every message",
+      errOf(r) == case[2], errOf(r))
+  end
+  pads[PAD].base.yapdelisted = savedDelisted
+
+  local saveBucket = bucket(D4)
+  local key = "daos-" .. string.format("%d", bucketOf(D4))
   pads[PAD].base[key] = "[]"
   pads[PAD].state, pads[PAD].gov = nil, FRESHGOV()
   r = send(ALICE, { Action = "Info" })
@@ -547,9 +624,9 @@ function yaptest()
   ok("and stays refused", errOf(r) == "Directory restore is incomplete", errOf(r))
   pads[PAD].base[key] = "{not json"
   r = send(ALICE, { Action = "Info" })
-  ok("an unreadable bucket refuses", errOf(r) == "Directory bucket " .. string.format("%d", bucketOf(FROG))
+  ok("an unreadable bucket refuses", errOf(r) == "Directory bucket " .. string.format("%d", bucketOf(D4))
     .. " is unreadable", errOf(r))
-  local other = (bucketOf(FROG) + 1) % 16
+  local other = (bucketOf(D4) + 1) % 16
   local otherKey = "daos-" .. string.format("%d", other)
   local otherSaved = pads[PAD].base[otherKey]
   pads[PAD].base[key] = "[]"
