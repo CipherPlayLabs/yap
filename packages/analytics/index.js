@@ -16,6 +16,10 @@ const SECRET_PARAM = /^(code|state|access_token|id_token|refresh_token|key|secre
 const SECRET_KEY = /seed|mnemonic|private|secret|password|jwk|token|signature|code/i;
 const SAME_ORIGIN = '/_analytics';
 const INTERNAL_KEY = 'paralith_internal';
+// The proxy takes 1 MiB a request (client_max_body_size 1m). A replay chunk is
+// sized as JSON, then sent as a string inside JSON, so escaping can double it:
+// at half the limit a chunk can never be refused (413) and retried forever.
+export const REPLAY_CHUNK_BYTES = 500_000;
 
 let op = null;
 let lastPage = '';
@@ -43,7 +47,10 @@ export function initAnalytics(product, env = {}, { replay = true } = {}) {
     trackScreenViews: false, // ours below: scrubbed URLs, and hash routes too
     trackOutgoingLinks: true,
     trackAttributes: true,
-    ...(replay ? { sessionReplay: { enabled: true, maskAllInputs: true, maskAllText: false, blockSelector: '[data-private]' } } : {}),
+    ...(replay ? { sessionReplay: {
+      enabled: true, maskAllInputs: true, maskAllText: false, blockSelector: '[data-private]',
+      maxPayloadBytes: REPLAY_CHUNK_BYTES,
+    } } : {}),
   });
   op('setGlobalProperties', { product, webdriver: navigator.webdriver === true, internal: teamDevice() });
   // OpenPanel keeps no utm_* global, so the landing's ride on every event.

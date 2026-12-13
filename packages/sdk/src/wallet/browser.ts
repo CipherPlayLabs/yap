@@ -15,7 +15,7 @@
  * a recovery-key download as soon as it is created.
  */
 
-export type WalletProviderId = 'injected' | 'permaweb' | 'local';
+export type WalletProviderId = 'injected' | 'permaweb' | 'gleam' | 'local';
 
 export type DataItemInput = {
   data: string | Uint8Array;
@@ -59,6 +59,7 @@ export type WalletConnection = {
 export type WalletAvailability = {
   injected: { available: boolean; name: string };
   permaweb: { available: boolean; name: string };
+  gleam: { available: boolean; name: string };
   local: { available: boolean; address: string | null };
 };
 
@@ -105,10 +106,21 @@ function injectedWallet(): ArweaveWallet | null {
   return (window as unknown as { arweaveWallet?: ArweaveWallet }).arweaveWallet ?? null;
 }
 
-/** PermawebOS deliberately uses its own namespace so it can coexist with Wander. */
-function permawebWallet(): ArweaveWallet | null {
+/**
+ * Wallets that inject under a name of their own, so they coexist with Wander's
+ * `arweaveWallet`: each speaks the same API and announces itself with an event.
+ * Gleam takes `arweaveWallet` only on a site its user picked it for.
+ */
+const NAMED = {
+  permaweb: { global: 'permawebConnect', event: 'permawebConnectLoaded', name: 'PermawebOS' },
+  gleam: { global: 'gleam', event: 'gleamWalletLoaded', name: 'Gleam' },
+} as const;
+type NamedProvider = keyof typeof NAMED;
+const isNamed = (provider: string | null): provider is NamedProvider => provider === 'permaweb' || provider === 'gleam';
+
+function namedWallet(provider: NamedProvider): ArweaveWallet | null {
   if (!inBrowser()) return null;
-  return (window as Window & { permawebConnect?: ArweaveWallet }).permawebConnect ?? null;
+  return (window as unknown as Record<string, ArweaveWallet | undefined>)[NAMED[provider].global] ?? null;
 }
 
 /**
@@ -151,7 +163,7 @@ function providerPreference(): WalletProviderId | 'off' | null {
   } catch {
     return null;
   }
-  return value === 'injected' || value === 'permaweb' || value === 'local' || value === 'off' ? value : null;
+  return value === 'injected' || isNamed(value) || value === 'local' || value === 'off' ? value : null;
 }
 
 function rememberProvider(provider: WalletProviderId | 'off') {
@@ -397,43 +409,32 @@ export function onWalletArrival(onArrive: () => void): () => void {
   if (!inBrowser()) return () => undefined;
   const events = [
     injectedWallet() ? null : 'arweaveWalletLoaded',
-    permawebWallet() ? null : 'permawebConnectLoaded',
+    ...(Object.keys(NAMED) as NamedProvider[]).map((p) => (namedWallet(p) ? null : NAMED[p].event)),
   ].filter((name): name is string => name !== null);
   for (const name of events) window.addEventListener(name, onArrive, { once: true });
   return () => { for (const name of events) window.removeEventListener(name, onArrive); };
 }
 
-async function waitForInjectedWallet(timeoutMs = 900): Promise<ArweaveWallet | null> {
-  const present = injectedWallet();
+/** The wallet `find` returns, waiting up to `timeoutMs` for `event` if it has not injected yet. */
+async function waitForWallet(find: () => ArweaveWallet | null, event: string, timeoutMs: number): Promise<ArweaveWallet | null> {
+  const present = find();
   if (present || !inBrowser()) return present;
   return new Promise((resolve) => {
     let settled = false;
     const finish = () => {
       if (settled) return;
       settled = true;
-      window.removeEventListener('arweaveWalletLoaded', finish);
-      resolve(injectedWallet());
+      window.removeEventListener(event, finish);
+      resolve(find());
     };
-    window.addEventListener('arweaveWalletLoaded', finish, { once: true });
+    window.addEventListener(event, finish, { once: true });
     window.setTimeout(finish, timeoutMs);
   });
 }
 
-async function waitForPermawebWallet(timeoutMs = 900): Promise<ArweaveWallet | null> {
-  const present = permawebWallet();
-  if (present || !inBrowser()) return present;
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      window.removeEventListener('permawebConnectLoaded', finish);
-      resolve(permawebWallet());
-    };
-    window.addEventListener('permawebConnectLoaded', finish, { once: true });
-    window.setTimeout(finish, timeoutMs);
-  });
-}
+const waitForInjectedWallet = (timeoutMs = 900) => waitForWallet(injectedWallet, 'arweaveWalletLoaded', timeoutMs);
+const waitForNamedWallet = (provider: NamedProvider, timeoutMs = 900) =>
+  waitForWallet(() => namedWallet(provider), NAMED[provider].event, timeoutMs);
 
 export function getWallet(): ArweaveWallet | null {
   // An injected wallet is the one installed NOW, not the object cached at the
@@ -444,7 +445,7 @@ export function getWallet(): ArweaveWallet | null {
   if (selectedProvider === 'injected' && selectedWallet !== remote) {
     return injectedWallet() ?? selectedWallet;
   }
-  return selectedWallet ?? injectedWallet() ?? permawebWallet();
+  return selectedWallet ?? injectedWallet() ?? namedWallet('permaweb');
 }
 
 export function getSelectedProvider(): WalletProviderId | null {
@@ -466,19 +467,26 @@ export function extensionLabel(name?: string | null): string {
 }
 
 export async function walletAvailability(): Promise<WalletAvailability> {
-  const [extension, permaweb, stored] = await Promise.all([
+  const [extension, permaweb, gleam, stored] = await Promise.all([
     waitForInjectedWallet(250),
-    waitForPermawebWallet(250),
+    waitForNamedWallet('permaweb', 250),
+    waitForNamedWallet('gleam', 250),
     readStoredWallet().catch(() => null),
   ]);
   return {
     injected: {
-      available: !!extension,
+      // Gleam in the `arweaveWallet` slot (its user picked it for this site)
+      // is offered once, as Gleam.
+      available: !!extension && !(gleam && (extension === gleam || extension.walletName === NAMED.gleam.name)),
       name: extensionLabel(extension?.walletName),
     },
     permaweb: {
       available: !!permaweb,
-      name: 'PermawebOS',
+      name: NAMED.permaweb.name,
+    },
+    gleam: {
+      available: !!gleam,
+      name: NAMED.gleam.name,
     },
     local: { available: !!stored, address: stored?.address ?? null },
   };
@@ -508,9 +516,10 @@ async function openWallet(provider: WalletProviderId): Promise<WalletConnection>
     };
   }
 
-  if (provider === 'permaweb') {
-    const wallet = await waitForPermawebWallet();
-    if (!wallet) throw new Error('PermawebOS was not detected in this browser.');
+  if (isNamed(provider)) {
+    const { name } = NAMED[provider];
+    const wallet = await waitForNamedWallet(provider);
+    if (!wallet) throw new Error(`${name} was not detected in this browser.`);
     const granted = await wallet.getPermissions().catch(() => [] as string[]);
     const wanted = connectPermissions();
     if (!wanted.every((permission) => granted.includes(permission))) {
@@ -518,13 +527,9 @@ async function openWallet(provider: WalletProviderId): Promise<WalletConnection>
     }
     const address = await wallet.getActiveAddress();
     selectedWallet = wallet;
-    selectedProvider = 'permaweb';
-    rememberProvider('permaweb');
-    return {
-      address,
-      provider: 'permaweb',
-      providerName: 'PermawebOS',
-    };
+    selectedProvider = provider;
+    rememberProvider(provider);
+    return { address, provider, providerName: name };
   }
 
   const wallet = await waitForInjectedWallet();
@@ -574,14 +579,14 @@ async function readWallet(): Promise<Found | null> {
     };
   }
 
-  if (preferred === 'permaweb') {
-    const wallet = await waitForPermawebWallet();
+  if (isNamed(preferred)) {
+    const wallet = await waitForNamedWallet(preferred);
     if (!wallet) return null;
     const granted = await wallet.getPermissions().catch(() => [] as string[]);
     if (!granted.includes('ACCESS_ADDRESS')) return null;
     const address = await wallet.getActiveAddress().catch(() => null);
     if (!address) return null;
-    return { wallet, connection: { address, provider: 'permaweb', providerName: 'PermawebOS' } };
+    return { wallet, connection: { address, provider: preferred, providerName: NAMED[preferred].name } };
   }
 
   const wallet = await waitForInjectedWallet();
@@ -675,7 +680,7 @@ export async function disconnectWallet(): Promise<void> {
   rememberProvider('off');
   // Disconnecting a device wallet means ending the session, not destroying
   // the only copy of its key. The saved identity remains selectable next time.
-  if (provider === 'injected' || provider === 'permaweb') {
+  if (provider === 'injected' || isNamed(provider)) {
     await wallet?.disconnect().catch(() => {});
   }
 }

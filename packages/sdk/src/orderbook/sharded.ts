@@ -91,7 +91,11 @@ export type Side = 'buy' | 'sell';
  * it past that, with a recorded result. Omitted: the conservative default.
  * `null` or 0: no deadline, the order runs however late its funds arrive.
  */
-export interface OrderOptions { tif?: string; stp?: string; expiresIn?: number; deadlineMs?: number | null }
+export interface OrderOptions {
+  tif?: string; stp?: string; expiresIn?: number; deadlineMs?: number | null;
+  /** Called once the order's one message is signed and scheduled: what is left is the node's. */
+  onSent?: () => void;
+}
 
 export const DEFAULT_ORDER_DEADLINE_MS = 120_000;
 
@@ -188,6 +192,22 @@ export interface Fill {
 export interface OrderExecution extends Order {
   filled: number; gross: string; fee: string; fillCount: number; filledAt: number;
   open: boolean; requestId?: string;
+  /** The placing message's own (signed) id and its slot on the pair, when the record named one. */
+  message?: string; slot?: number;
+}
+
+/**
+ * A scheduled message's own id: the key of its one real signature commitment
+ * (`type` or `alg`, never hmac). None, or more than one, is no id: a wrong
+ * message in a link is worse than no link.
+ */
+export function signedMessageId(message: Record<string, unknown> | null | undefined): string | undefined {
+  const commitments = message?.commitments;
+  if (!commitments || typeof commitments !== 'object') return undefined;
+  const signed = Object.entries(commitments as Record<string, { type?: unknown; alg?: unknown }>)
+    .filter(([id, c]) => /^[A-Za-z0-9_-]{43}$/.test(id) && c && typeof c === 'object'
+      && /^(rsa-pss|ed25519|secp256k1|ecdsa)/i.test(String(c.type ?? c.alg ?? '')));
+  return signed.length === 1 ? signed[0][0] : undefined;
 }
 
 /** Summarise an exact order result, never the account's truncated fill preview. */
@@ -302,14 +322,15 @@ const big = (value: unknown) => {
   try { return BigInt(String(value ?? '0')); } catch { return 0n; }
 };
 /**
- * How long a remembered EMPTY pair row stands (no orders, funds or LP): only
- * the account's own writes change one, and each write re-reads what it
- * touched. Re-reading every pair at the 30 s age was most of a trader's reads.
+ * How long a remembered QUIET pair row stands: no resting orders and no LP, so
+ * nobody but the account itself can change it -- free funds move only on the
+ * account's own writes, and each write re-reads what it touched. Re-reading
+ * every pair holding a few funds at the 30 s age was most of a trader's reads,
+ * and at 2,700 wallets ~60 reads/s on every pair (2026-11-30).
  */
 const EMPTY_ROW_MAX_AGE_MS = 5 * 60_000;
-const isEmptyRow = (row: Row) => !row.orders?.length
-  && !(row.lp && !Array.isArray(row.lp) && Object.keys(row.lp).length)
-  && !Object.values(row.free && !Array.isArray(row.free) ? row.free : {}).some((amount) => big(amount) > 0n);
+const isQuietRow = (row: Row) => !row.orders?.length
+  && !(row.lp && !Array.isArray(row.lp) && Object.keys(row.lp).length);
 const unwrap = <T>(value: T): T => {
   const error = (value as { error?: unknown } | null)?.error;
   if (error) throw new Error(String(error));
@@ -810,7 +831,7 @@ export class ShardedVenue {
     const rows = await this.readRows(address, all.filter((where) => {
       const entry = known?.get(where);
       return fresh.includes(where) || !entry
-        || entry.at < (where !== VAULT && isEmptyRow(entry.row) ? oldestEmpty : oldest);
+        || entry.at < (where !== VAULT && isQuietRow(entry.row) ? oldestEmpty : oldest);
     }), pairs);
     if (all.some((where) => !rows.has(where))) {
       throw new Error('Some venue balances and orders could not be read. Try refreshing.');
@@ -846,9 +867,11 @@ export class ShardedVenue {
    */
   async position(address: string): Promise<ShardedPosition> {
     const known = this.rows.get(address);
-    return this.summed(address, [VAULT, ...Object.keys(await this.pairs()).filter((where) => {
+    // The vault row goes by its 30 s age like any other: it moves on the account's own writes, which
+    // re-read what they touch. Forced on every call it was a read per wallet per position read.
+    return this.summed(address, [...Object.keys(await this.pairs()).filter((where) => {
       const entry = known?.get(where);
-      return !entry || !isEmptyRow(entry.row);
+      return !entry || !isQuietRow(entry.row);
     })]);
   }
 
@@ -896,6 +919,7 @@ export class ShardedVenue {
     address: string, asset: string, amount: bigint, destination: string,
     final: Record<string, unknown>, direct: Record<string, string>,
     extra: (first: Record<string, unknown> | undefined) => Record<string, unknown>,
+    onSent?: () => void,
   ): Promise<T> {
     const pairs = await this.pairs();
     const entry = pairs[destination];
@@ -914,7 +938,7 @@ export class ShardedVenue {
     }
     const inVenue = Object.values(held).reduce((sum, n) => sum + n, 0n);
     if (destination !== VAULT && inVenue < amount && this.walletBalance) {
-      return this.fromWallet(address, asset, amount, destination, final, held) as Promise<T>;
+      return this.fromWallet(address, asset, amount, destination, final, held, onSent) as Promise<T>;
     }
     const route = planRoute(held, asset, amount, destination, [final]);
     // A withdrawal is paid once the wallet holds the amount more.
@@ -931,6 +955,7 @@ export class ShardedVenue {
       return this.shaped<T>(address, await this.transport.send(this.processOf(destination, pairs),
         tags(direct), {
           requiredOutbox: withdraw,
+          ...(onSent ? { onSent: () => onSent() } : {}),
           ...(withdraw && payout ? { deliveryOptions: { confirm: this.paid(address, payout) } } : {}),
         }), extra, [destination]);
     }
@@ -963,7 +988,10 @@ export class ShardedVenue {
         Action: 'Batch', Ops: JSON.stringify(route.ops), ActionId: actionId('route'),
       }), {
         requiredOutbox: true,
-        onSent: ({ slot, id }) => { if (pending) pending.origin = { process: first, slot, ...(id ? { message: id } : {}) }; },
+        onSent: ({ slot, id }) => {
+          if (pending) pending.origin = { process: first, slot, ...(id ? { message: id } : {}) };
+          onSent?.();
+        },
         ...(pending ? { deliveryOptions: { confirm: this.landed(address, pending) } } : {}),
       });
     } catch (error) {
@@ -1015,7 +1043,10 @@ export class ShardedVenue {
               requestId = ops[0].requestId;
             }
           } catch { /* The result is still valid history without a submission id. */ }
-          known.set(id, { ...execution, requestId });
+          // A push from another process is not what the account signed: no id rather than its.
+          const pushed = message['from-process'] ?? message['From-Process'];
+          const signedId = pushed ? undefined : signedMessageId(message);
+          known.set(id, { ...execution, requestId, ...(signedId ? { message: signedId, slot: record.slot } : {}) });
           // The record is the placement's reply, so a re-read never changes it.
           this.executionsSettled.add(key);
           if (known.size > 10) {
@@ -1045,7 +1076,7 @@ export class ShardedVenue {
    * arrival the deposit stays free on the pair, which `settlePending` reports.
    */
   private async fromWallet(address: string, asset: string, amount: bigint, destination: string,
-                           final: Record<string, unknown>, held: Record<string, bigint>) {
+                           final: Record<string, unknown>, held: Record<string, bigint>, onSent?: () => void) {
     const pairs = await this.pairs();
     const meta = (await this.assets())[asset];
     const label = meta?.ticker || asset;
@@ -1091,7 +1122,7 @@ export class ShardedVenue {
         ...(route.pair ? { 'X-Pair': route.pair } : {}), 'X-Then': JSON.stringify(route.then),
       }), {
         requiredOutbox: true,
-        onSent: ({ slot, id }) => { pending.origin = { process: token, slot, ...(id ? { message: id } : {}) }; },
+        onSent: ({ slot, id }) => { pending.origin = { process: token, slot, ...(id ? { message: id } : {}) }; onSent?.(); },
         deliveryOptions: { confirm: this.landed(address, pending) },
       });
     } catch (error) {
@@ -1397,7 +1428,7 @@ export class ShardedVenue {
       ...(options.stp ? { Stp: options.stp } : {}),
       ...(options.expiresIn ? { ExpiresIn: String(Math.floor(options.expiresIn)) } : {}),
       ...(deadline ? { Deadline: deadline } : {}),
-    }, (first) => ({ order: withPairIds(pair.id, first) }));
+    }, (first) => ({ order: withPairIds(pair.id, first) }), options.onSent);
   }
 
   /**

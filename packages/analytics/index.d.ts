@@ -8,6 +8,8 @@ export interface AnalyticsEnv {
 }
 
 export type EventProps = Record<string, string | number | boolean | null | undefined>;
+/** Largest session-replay chunk, in bytes: half the proxy's 1 MiB, since the chunk is escaped again in the body. */
+export const REPLAY_CHUNK_BYTES: number;
 
 /** product: game, markets, trade, bridge, dao, docs, link, rugless, yap. */
 export function initAnalytics(product: string, env?: AnalyticsEnv | Record<string, unknown>, options?: { replay?: boolean }): boolean;

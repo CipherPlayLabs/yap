@@ -87,9 +87,12 @@ local CREDITS_KEPT = 256
 --- atom each fill every slot. Filling N slots costs N percent of the stake.
 local PROPOSE_FLOOR_BPS = 100
 --- The token accepts a process's payouts only within 256 sequences of the
---- last one it confirmed (rune.lua TRANSFER_WINDOW). Staying under it means a
---- payout is never refused for being too far ahead.
+--- last one it confirmed (rune.lua TRANSFER_WINDOW). A payout past this waits,
+--- unsent, and goes out when an earlier one clears: never refused.
 local PAYOUT_WINDOW = 255
+--- How long a sent, unconfirmed payout waits before Resend-Payout sends it
+--- again: each resend is a slot at the token.
+local RESEND_GAP = 60000
 --- Matched to the node's own lua@5.3b checkpoint cadence, as vault.lua is.
 local CHECKPOINT_EVERY = 1000
 --- AO's conventional burn address: 43 zeros. No key can sign for it, so a
@@ -726,9 +729,13 @@ local function S()
   s.totalDeposits = int(s.totalDeposits, 0)
   s.slashed = int(s.slashed, 0)
   s.slashQueue = type(s.slashQueue) == "table" and s.slashQueue or {}
+  -- Whether the token applies X-Transfer-Sequence once: nil until known,
+  -- "declared" (its own notices say so), "proven" (it answered the probe's
+  -- repeat as a Duplicate) or "refused" (it paid the repeat). Stake waits in
+  -- `heldStakes` until it is known.
+  s.heldStakes = type(s.heldStakes) == "table" and s.heldStakes or {}
   s.chat = Chat.state(s.chat)
   s.fresh = Fresh.book(s.fresh)
-  s.tokenSequenced = s.tokenSequenced == true
   return s
 end
 
@@ -852,28 +859,42 @@ local DEFINITION_KEYS = {
   "dao-name", "slash-recipient", "dao-token", "dao-ticker", "dao-denomination", "dao-admin",
 }
 
---- The definition reader, and whether it was read through ao.resolve. On
---- lua-patch@1.0 a DAO spawned from the shared Yap/Rugless module carries no
---- definition in its bootstrap, so it reads its own spawn message, key by
---- exact lowercase path, as a launch token does (rugless token.lua
---- `definitionOf`). A deploy that puts the rules in the bootstrap
---- (dao53bModuleSources) is read as before.
+--- This process's own spawn message, when `req` is it: the definition is
+--- slot 0 (dev_scheduler assigns the spawn), and a message with one signature
+--- has that signature's id as its id, which for the definition is the process
+--- id (game/kernel/door.lua). Nothing else can carry that id.
+local function ownSpawn(req)
+  local own = req and (req.process or req.Process)
+  local body = req and (req.body or req.Body)
+  local c = type(body) == "table" and (body.commitments or body.Commitments) or nil
+  if not validId(own) or type(c) ~= "table" then return nil end
+  local n, mine = 0, false
+  for id, commitment in pairs(c) do
+    if type(commitment) == "table" and SIGNATURE_ALGS[commitment.type or commitment.alg] then
+      n = n + 1
+      if id == own then mine = true end
+    end
+  end
+  return n == 1 and mine and body or nil
+end
+
+--- The definition reader. On lua-patch@1.0 a DAO spawned from the shared
+--- Yap/Rugless module carries no definition in its bootstrap, so it reads its
+--- own spawn message where the schedule hands it over: as slot 0's message,
+--- key by exact lowercase name. Never through ao.resolve: a verifying node
+--- replays a slot without other reads, and must configure the same. A deploy
+--- that puts the rules in the bootstrap (dao53bModuleSources) is read as before.
 local function definitionOf(base, req)
   for _, key in ipairs(DEFINITION_KEYS) do
     if definitionTag(base, key) ~= nil then
-      return function(name) return definitionTag(base, name) end, false
+      return function(name) return definitionTag(base, name) end
     end
   end
-  local own = req and (req.process or req.Process)
-  if not validId(own) or type(ao) ~= "table" or type(ao.resolve) ~= "function" then
-    return function() return nil end, false
+  local spawn = ownSpawn(req) or {}
+  return function(name)
+    local value = spawn[string.lower(name)]
+    return type(value) == "string" and value ~= "" and value or nil
   end
-  local found = {}
-  for _, key in ipairs(DEFINITION_KEYS) do
-    local ok, status, value = pcall(ao.resolve, "/" .. own .. "/" .. key)
-    if ok and status == "ok" and type(value) == "string" and value ~= "" then found[key] = value end
-  end
-  return function(name) return found[string.lower(name)] end, true
 end
 
 --- Read every rule off the definition, once. Returns a problem or nil.
@@ -881,7 +902,7 @@ local function configure(base, req)
   local s = S()
   if s.configured then return nil end
   if s.configProblem then return s.configProblem end
-  local def, resolved = definitionOf(base, req)
+  local def = definitionOf(base, req)
   local c, named = readRules(def, nil)
   -- On success the second value is how many rules were named, not a problem.
   local why = c == nil and named or nil
@@ -897,8 +918,8 @@ local function configure(base, req)
   end
   if why then
     -- Never half-configured: a definition is immutable, so the problem is too.
-    -- A spawn read can fail for a slot, so only a definition in hand is final.
-    if not resolved then s.configProblem = why end
+    -- It is in hand (the bootstrap, or slot 0) or it never will be.
+    s.configProblem = why
     return why
   end
   applyRules(c)
@@ -1056,6 +1077,7 @@ local function close(p, status)
 end
 
 local flushSlashes -- defined with the payouts below
+local creditHeld, holdStake -- defined with the sequence probe below
 
 --- Every message closes whatever has run out of time. There are at most
 --- Max-Active-Proposals of them, so this is a short walk.
@@ -1109,8 +1131,9 @@ local function infoView()
     Stakers = s.stakerCount,
     Proposals = s.proposalSeq, OpenProposals = #s.openIds,
     PendingPayouts = pending,
-    TokenSequenced = s.tokenSequenced,
     Quarantined = #s.quarantine,
+    TokenSequenced = s.tokenProof or (s.probe and "probing") or "unknown",
+    HeldStakes = #s.heldStakes,
     Configured = s.configured == true,
     Problem = s.configProblem,
   }
@@ -1195,16 +1218,32 @@ local function transferOut(row)
   }
 end
 
-local function payout(account, amount, kind)
-  local s = S()
+local function lowestPending()
   local lowest = nil
-  for _, row in pairs(s.payouts) do
+  for _, row in pairs(S().payouts) do
     local seq = int(row.sequence, 0)
     if lowest == nil or seq < lowest then lowest = seq end
   end
-  if lowest and s.payoutSeq + 1 - lowest >= PAYOUT_WINDOW then
-    return nil, "Payouts are waiting on the token; try again shortly"
+  return lowest
+end
+
+--- Emit `row` under `key` if the token's window takes it; otherwise it waits,
+--- unsent, for an earlier payout to clear. Returns whether it went.
+local function sendPayout(row, key)
+  if int(row.sequence, 0) > (lowestPending() or row.sequence) + PAYOUT_WINDOW - 1 then
+    row.sent = false
+    return false
   end
+  row.sent = true
+  emit(key, transferOut(row))
+  return true
+end
+
+--- Queue a payout and send it under `key` if the window allows. Never
+--- refused: one payout the token has not confirmed cannot hold anyone else's
+--- back for longer than a resend takes, and anyone may resend it.
+local function payout(account, amount, kind, key)
+  local s = S()
   s.payoutSeq = s.payoutSeq + 1
   local id = "w" .. asString(s.epoch) .. "-" .. asString(s.payoutSeq)
   local row = { id = id, account = account, amount = amount, sequence = s.payoutSeq, at = Now,
@@ -1212,19 +1251,26 @@ local function payout(account, amount, kind)
   s.payouts[id] = row
   markState()
   Dirty.info = true
+  sendPayout(row, key(id))
   return row
 end
 
---- Send vetoed deposits on, oldest first. One the window cannot take yet
---- stays queued and goes with the next message.
+--- Release payouts that were waiting for the window, lowest sequence first.
+local function flushPayouts()
+  local waiting = {}
+  for _, row in pairs(S().payouts) do if row.sent == false then waiting[#waiting + 1] = row end end
+  table.sort(waiting, function(a, b) return int(a.sequence, 0) < int(b.sequence, 0) end)
+  for _, row in ipairs(waiting) do
+    if not sendPayout(row, "payout-" .. row.id) then return end
+  end
+end
+
+--- Send vetoed deposits on, oldest first.
 flushSlashes = function()
   local s = S()
   while #s.slashQueue > 0 do
-    local due = s.slashQueue[1]
-    local row = payout(due.account, int(due.amount, 0), "Slash")
-    if not row then return end
-    table.remove(s.slashQueue, 1)
-    emit("slash-" .. row.id, transferOut(row))
+    local due = table.remove(s.slashQueue, 1)
+    payout(due.account, int(due.amount, 0), "Slash", function(id) return "slash-" .. id end)
   end
 end
 
@@ -1233,8 +1279,7 @@ local function releaseDue(address)
   local row = staker(address, false)
   if not row or int(row.cooling, 0) <= 0 or Now < int(row.releaseAt, 0) then return nil end
   local amount = int(row.cooling, 0)
-  local paid, why = payout(address, amount)
-  if not paid then return nil, why end
+  local paid = payout(address, amount, nil, function() return "payout" end)
   row.cooling = 0
   row.releaseAt = 0
   S().totalCooling = S().totalCooling - amount
@@ -1243,21 +1288,104 @@ local function releaseDue(address)
   return paid
 end
 
---- The token says, on a notice it sends here, that it pays each
---- X-Transfer-Sequence once. Only the token writes un-prefixed tags on its own
---- notices (a sender can add `X-` tags only), and only the admitted token's
---- notices reach this, so this is the token's own word.
-local function noteProtocol(msg)
-  local s = S()
-  if s.tokenSequenced or word(tag(msg, "Transfer-Protocol")) ~= "sequencedv1" then return end
-  s.tokenSequenced = true
-  markState()
-  Dirty.info = true
-end
-
 -- Handlers -----------------------------------------------------------------------
 
 local H = {}
+
+-- The sequence probe ---------------------------------------------------------------
+--
+-- A token that does not declare sequenced-v1 on its notices is asked by
+-- behaviour, once per DAO: the first held stake of at least two atoms pays
+-- its staker one atom twice, under ONE X-Transfer-Sequence. A token that
+-- applies a sequence once pays the first and answers the second with a
+-- Debit-Notice marked Duplicate: proven, and every held stake is credited
+-- (the prober's less the atom it got back). A token that pays both is
+-- refused for good: its stakes stay held, returnable to their stakers on
+-- their own request (Return-Stake), and nothing through it is ever resent.
+-- The probe is re-sendable from state (Resend-Payout) until it is answered.
+-- Nobody else's money moves: both atoms come out of the prober's own stake.
+
+local function creditStake(sender, amount)
+  local s = S()
+  local row = staker(sender, true)
+  addStake(row, amount)
+  s.totalActive = s.totalActive + amount
+  touch(sender)
+  return row
+end
+
+local function probeMessage(p)
+  return { target = S().config.token, Action = "Transfer", Recipient = p.account, Quantity = "1",
+    ["X-Reference"] = p.id, ["X-Transfer-Sequence"] = asString(p.sequence), ["X-Dao-Action"] = "Probe" }
+end
+
+local function sendProbe(p, prefix)
+  emit(prefix .. "-1", probeMessage(p))
+  emit(prefix .. "-2", probeMessage(p))
+end
+
+--- Credit every held stake (the token is known to dedupe).
+creditHeld = function()
+  local s = S()
+  for _, h in ipairs(s.heldStakes) do
+    if int(h.amount, 0) > 0 then creditStake(h.sender, int(h.amount, 0)) end
+  end
+  s.heldStakes = {}
+  Dirty.info = true
+  markState()
+end
+
+holdStake = function(base, sender, amount, reference)
+  local s = S()
+  local h = { sender = sender, amount = amount, reference = reference, at = Now }
+  s.heldStakes[#s.heldStakes + 1] = h
+  markState()
+  Dirty.info = true
+  if s.tokenProof == nil and not s.probe and amount >= 2 then
+    s.payoutSeq = s.payoutSeq + 1
+    s.probe = { id = "probe-" .. asString(s.epoch) .. "-" .. asString(s.payoutSeq), sequence = s.payoutSeq,
+      account = sender, reference = reference, applied = 0, at = Now }
+    h.probe = true
+    sendProbe(s.probe, "probe")
+  end
+  if s.tokenProof == "refused" then
+    return fail(base, "Held: the token does not apply X-Transfer-Sequence once; Return-Stake returns it")
+  end
+  return reply(base, { held = asString(amount), account = sender,
+    reason = "Held until the token is known to apply X-Transfer-Sequence once" })
+end
+
+--- One of the probe's Debit-Notices. `duplicate`: the token answered the
+--- repeat without paying it.
+local function probeNotice(duplicate)
+  local s, p = S(), S().probe
+  local prober = nil
+  for _, h in ipairs(s.heldStakes) do if h.probe then prober = h end end
+  if p.answered and s.tokenProof ~= "refused" then return "unchanged" end
+  if not duplicate then
+    p.applied = int(p.applied, 0) + 1
+    -- Every atom the token paid came out of the prober's own stake.
+    if prober then prober.amount = math.max(0, int(prober.amount, 0) - 1) end
+  end
+  markState()
+  Dirty.info = true
+  if s.tokenProof == "refused" then return "refused" end
+  if duplicate then
+    -- Applied once and the repeat refused: if the first notice was lost, the
+    -- one atom it paid still comes out of the prober's stake.
+    if prober and int(p.applied, 0) == 0 then prober.amount = math.max(0, int(prober.amount, 0) - 1) end
+    p.answered = true
+    if s.tokenProof == nil then s.tokenProof = "proven" end
+    creditHeld()
+    return "proven"
+  end
+  if int(p.applied, 0) >= 2 then
+    p.answered = true
+    if s.tokenProof == nil then s.tokenProof = "refused" end
+    return "refused"
+  end
+  return "applied"
+end
 
 H["Info"] = function(base)
   return reply(base, infoView())
@@ -1273,7 +1401,6 @@ H["Credit-Notice"] = function(base, msg)
     if from then s.ignored = s.ignored + 1; markState() end
     return fail(base, from and "This DAO accepts only " .. s.config.token or "Not authorised")
   end
-  noteProtocol(msg)
   local reference = tag(msg, "Reference") or tag(msg, "Id")
   if type(reference) ~= "string" then return fail(base, "Credit-Notice carries no Reference") end
   local sender = tag(msg, "Sender")
@@ -1308,7 +1435,7 @@ H["Credit-Notice"] = function(base, msg)
   markState()
   local amount, why = quantity(tag(msg, "Quantity"))
   if not seq and amount then why = "Reference is not a transfer sequence" end
-  if not validId(sender) or not amount or not seq then
+  if why or not validId(sender) or not amount or not seq then
     -- The tokens already moved. Record why, never pretend it did not happen.
     s.quarantine[#s.quarantine + 1] = { reference = reference, sender = tostring(sender),
       quantity = tostring(tag(msg, "Quantity")), reason = why or "Sender is not an address", at = Now }
@@ -1316,10 +1443,19 @@ H["Credit-Notice"] = function(base, msg)
     Dirty.info = true
     return fail(base, "Quarantined: " .. (why or "Sender is not an address"))
   end
-  local row = staker(sender, true)
-  addStake(row, amount)
-  s.totalActive = s.totalActive + amount
-  touch(sender)
+  -- Every payout is resendable by anyone, which pays once only on a token
+  -- that applies X-Transfer-Sequence once. Stake is credited only once the
+  -- token is known to: its own notice declares it (rune.lua, token.lua), or
+  -- it answered the probe's repeat as a Duplicate. Until then stake is held.
+  if tag(msg, "Process-Transfer-Protocol") == "sequenced-v1" and s.tokenProof == nil then
+    s.tokenProof = "declared"
+    Dirty.info = true
+    if not s.probe then creditHeld() end
+  end
+  if s.tokenProof ~= "declared" and s.tokenProof ~= "proven" then
+    return holdStake(base, sender, amount, reference)
+  end
+  local row = creditStake(sender, amount)
   return reply(base, { staked = asString(amount), active = asString(row.active), account = sender })
 end
 
@@ -1327,13 +1463,17 @@ end
 H["Debit-Notice"] = function(base, msg)
   local s = S()
   if sourceProcess(msg, base) ~= s.config.token then return fail(base, "Not authorised") end
-  noteProtocol(msg)
   local id = tag(msg, "X-Reference")
+  if s.probe and id == s.probe.id then
+    local outcome = probeNotice(tag(msg, "Duplicate") == "true")
+    return reply(base, { probe = id, outcome = outcome, token = s.tokenProof or "probing" })
+  end
   local row = id and s.payouts[id]
   if not row then return reply(base, { payout = "unchanged" }) end
   s.payouts[id] = nil
   markState()
   Dirty.info = true
+  flushPayouts()
   return reply(base, { payout = id, settled = true })
 end
 
@@ -1359,7 +1499,6 @@ H["Unstake"] = function(base, msg)
   s.totalCooling = s.totalCooling + amount
   touch(who)
   local paid = releaseDue(who)
-  if paid then emit("payout", transferOut(paid)) end
   return reply(base, {
     unstaked = asString(amount), releaseAt = row.releaseAt,
     payout = paid and paid.id or nil,
@@ -1375,25 +1514,85 @@ H["Withdraw"] = function(base, msg)
     return fail(base, "Locked until " .. asString(row.releaseAt))
   end
   local amount = int(row.cooling, 0)
-  local paid, why = releaseDue(who)
-  if not paid then return fail(base, why or "Nothing to withdraw") end
-  emit("payout", transferOut(paid))
-  return reply(base, { withdrawn = asString(amount), payout = paid.id })
+  local paid = releaseDue(who)
+  if not paid then return fail(base, "Nothing to withdraw") end
+  return reply(base, { withdrawn = asString(amount), payout = paid.id, sent = paid.sent })
 end
 
---- Re-emit a payout the token has not confirmed, with the SAME sequence.
---- Only once the token has said, on a notice of its own, that it pays a
---- sequence once (`tokenSequenced`): an unsequenced token would pay every
---- resend out of other stakers' tokens. Then anyone may ask, so a payout nobody
---- pushed can never hold the payout window shut.
+--- Re-emit a sent payout the token has not confirmed: `Payout` names one,
+--- or with none, every one. Anyone may ask, and it moves nothing: stake is
+--- only ever credited from a sequenced token (Credit-Notice), which applies
+--- an X-Transfer-Sequence once and answers a repeat with a Debit-Notice that
+--- clears the row. Each payout goes again at most once a RESEND_GAP, so no
+--- absent recipient can hold every other staker's payout behind theirs.
+local function resend(row, key)
+  if row.sent == false then return false, "This payout is waiting for an earlier one" end
+  if Now - int(row.resentAt, int(row.at, 0)) < RESEND_GAP then return false, "Resent recently; try again shortly" end
+  row.resentAt = Now
+  markState()
+  emit(key, transferOut(row))
+  return true
+end
+
 H["Resend-Payout"] = function(base, msg)
-  local row = S().payouts[tag(msg, "Payout") or ""]
-  if not row then return fail(base, "No such pending payout") end
-  if not S().tokenSequenced then
-    return fail(base, "The token has not shown it pays a sequence once (sequenced-v1), so a payout cannot be resent")
+  local s = S()
+  local id = tag(msg, "Payout")
+  local p = s.probe
+  -- The unanswered probe: the one resend allowed before the token is known,
+  -- and the question it asks is whether a repeat is paid.
+  local probed = 0
+  if p and not p.answered and s.tokenProof ~= "refused" and (id == nil or id == p.id) then
+    if Now - int(p.resentAt, int(p.at, 0)) < RESEND_GAP then
+      if id ~= nil then return fail(base, "Resent recently; try again shortly") end
+    else
+      p.resentAt = Now
+      markState()
+      sendProbe(p, "probe-resend")
+      probed = 1
+      if id ~= nil then return reply(base, { payout = p.id, resent = true }) end
+    end
   end
-  emit("payout", transferOut(row))
-  return reply(base, { payout = row.id, resent = true })
+  if s.tokenProof ~= "proven" and s.tokenProof ~= "declared" then
+    if id ~= nil then
+      return fail(base, "The token is not known to apply X-Transfer-Sequence once: nothing through it is resent")
+    end
+    return reply(base, { resent = probed })
+  end
+  if id ~= nil then
+    local row = S().payouts[id]
+    if not row then return fail(base, "No such pending payout") end
+    local sent, why = resend(row, "payout")
+    if not sent then return fail(base, why) end
+    return reply(base, { payout = row.id, resent = true })
+  end
+  local n = 0
+  for _, row in pairs(S().payouts) do
+    if resend(row, "payout-" .. row.id) then n = n + 1 end
+  end
+  return reply(base, { resent = n })
+end
+
+--- A staker takes back what is held for them while the token is not known
+--- to apply X-Transfer-Sequence once (or is known not to). The stake under an
+--- unanswered probe waits for its answer. Sent once, never resent.
+H["Return-Stake"] = function(base, msg)
+  local s = S()
+  local who = actor(msg, base)
+  if not who then return fail(base, "Unsigned messages cannot take stake back") end
+  local keep, amount = {}, 0
+  for _, h in ipairs(s.heldStakes) do
+    if h.sender == who and not (h.probe and not (s.probe and s.probe.answered)) then
+      amount = amount + int(h.amount, 0)
+    else
+      keep[#keep + 1] = h
+    end
+  end
+  if amount <= 0 then return fail(base, "Nothing is held for you") end
+  s.heldStakes = keep
+  markState()
+  Dirty.info = true
+  local paid = payout(who, amount, "Return", function(id) return "return-" .. id end)
+  return reply(base, { returned = asString(amount), payout = paid.id })
 end
 
 H["Propose"] = function(base, msg)

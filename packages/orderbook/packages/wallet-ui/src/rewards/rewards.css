@@ -1,0 +1,138 @@
+/*
+  Rewards: the join prompt under the wallet button, the drawer and the board.
+  Same --pwk-* tokens as the wallet, so each site's own palette, radius and
+  faces apply. Numbers are mono; nothing is set under 12px.
+*/
+
+/* The Leaderboard row in the wallet menu is a link. */
+.pwk a.pwk-item { color: inherit; text-decoration: none; }
+
+/* -- the join prompt ------------------------------------------------------ */
+.pwk .pwk-rewards-prompt {
+  position: absolute; top: calc(100% + 8px); right: 0; z-index: 59; display: grid; gap: 10px;
+  width: 280px; max-width: calc(100vw - 24px); padding: 14px;
+  border: 1px solid var(--pwk-border); border-radius: var(--pwk-radius);
+  background: var(--pwk-surface); box-shadow: 0 18px 48px rgb(0 0 0 / 0.35);
+  animation: pwk-pop 0.12s ease-out;
+}
+.pwk .pwk-rewards-prompt-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 14px; }
+.pwk .pwk-rewards-prompt-head .pwk-close { width: 28px; height: 28px; }
+.pwk .pwk-rewards-later { justify-self: center; color: var(--pwk-muted) !important; font-weight: 500; }
+
+.pwk .pwk-rewards-join { display: grid; gap: 10px; }
+.pwk .pwk-rewards-join .pwk-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
+.pwk .pwk-rewards-join .pwk-btn:disabled { cursor: default; opacity: 0.8; }
+.pwk .pwk-rewards-note { margin: 0; color: var(--pwk-muted); font-size: 13px; }
+.pwk .pwk-rewards-error { margin: 0; color: var(--pwk-bad); font-size: 13px; }
+.pwk .pwk-rewards-turnstile { min-height: 65px; }
+.pwk .pwk-rewards-badge {
+  display: inline-flex; align-items: center; padding: 1px 8px; border-radius: var(--pwk-radius);
+  background: color-mix(in srgb, var(--pwk-warn) 16%, transparent); color: var(--pwk-warn); font-size: 12px; font-weight: 600;
+}
+.pwk .pwk-rewards-flash {
+  padding: 8px 10px; border-radius: var(--pwk-radius); background: color-mix(in srgb, var(--pwk-good) 14%, transparent); font-size: 13px;
+}
+
+/* -- the drawer: a side panel on the wallet's edge ------------------------ */
+.pwk.pwk-rewards-drawer {
+  inset: 0 0 0 auto; width: min(360px, 100vw); height: 100dvh; max-width: 100vw; max-height: 100dvh;
+  margin: 0; padding: 0; border: 0; border-left: 1px solid var(--pwk-border); border-radius: 0;
+  background: var(--pwk-surface); color: var(--pwk-text); box-shadow: -24px 0 60px rgb(0 0 0 / 0.35);
+  overflow-y: auto; overscroll-behavior: contain;
+}
+.pwk.pwk-rewards-drawer::backdrop { background: color-mix(in srgb, var(--pwk-backdrop) 60%, transparent); }
+.pwk.pwk-rewards-drawer[open] { animation: pwk-slide 0.16s ease-out; }
+@keyframes pwk-slide { from { transform: translateX(24px); opacity: 0; } }
+.pwk .pwk-rw-body { display: grid; gap: 14px; padding: 14px 16px calc(16px + env(safe-area-inset-bottom)); }
+.pwk .pwk-rw-head { display: flex; align-items: center; gap: 8px; min-height: 34px; }
+.pwk .pwk-rw-head h2 { margin: 0; font-size: 16px; font-weight: 650; }
+.pwk .pwk-rw-head code { margin-left: auto; color: var(--pwk-muted); font-size: 12px; }
+.pwk .pwk-rw-head .pwk-close { width: 32px; height: 32px; align-self: center; }
+
+.pwk .pwk-rw-top { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.pwk .pwk-rw-stat {
+  display: grid; gap: 2px; padding: 10px 12px; border: 1px solid var(--pwk-border); border-radius: var(--pwk-radius);
+  background: var(--pwk-raised);
+}
+.pwk .pwk-rw-stat > span { color: var(--pwk-muted); font-size: 12px; }
+.pwk .pwk-rw-stat strong { display: inline-flex; align-items: center; gap: 4px; font-size: 18px; font-weight: 650; }
+.pwk .pwk-rw-stat strong svg { width: 16px; height: 16px; color: var(--pwk-muted); }
+.pwk .pwk-rw-stat[data-lit] strong svg:first-child { color: var(--pwk-warn); }
+.pwk .pwk-rw-stat[data-lit] strong svg + svg { color: var(--pwk-good); width: 14px; height: 14px; }
+
+.pwk .pwk-rw-links { display: grid; gap: 8px; }
+.pwk .pwk-rw-links-head { display: flex; align-items: baseline; justify-content: space-between; font-size: 12px; color: var(--pwk-muted); }
+.pwk .pwk-rw-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.pwk .pwk-rw-chip {
+  display: inline-flex; align-items: center; gap: 5px; min-height: 30px; padding: 0 10px;
+  border: 1px solid var(--pwk-border); border-radius: var(--pwk-radius); background: transparent;
+  font-size: 13px; font-weight: 500; cursor: pointer;
+}
+.pwk .pwk-rw-chip svg { width: 14px; height: 14px; color: var(--pwk-muted); }
+.pwk button.pwk-rw-chip:hover:not(:disabled) { border-color: var(--pwk-accent); }
+.pwk button.pwk-rw-chip:disabled { cursor: default; opacity: 0.7; }
+.pwk .pwk-rw-chip[data-state="verified"] { border-color: color-mix(in srgb, var(--pwk-good) 45%, var(--pwk-border)); cursor: default; }
+.pwk .pwk-rw-chip[data-state="verified"] svg { color: var(--pwk-good); }
+.pwk .pwk-rw-chip[data-state="pending"] { border-color: color-mix(in srgb, var(--pwk-warn) 45%, var(--pwk-border)); }
+.pwk .pwk-rw-chip small { color: var(--pwk-warn); font-size: 12px; }
+.pwk .pwk-rw-chip[data-state="off"] { color: var(--pwk-muted); border-style: dashed; cursor: default; }
+.pwk .pwk-rw-chip[data-state="off"] small { color: var(--pwk-muted); }
+.pwk .pwk-rw-chip .pwk-spin { width: 12px; height: 12px; }
+.pwk .pwk-rewards-email { display: flex; gap: 6px; }
+.pwk .pwk-rewards-email input {
+  flex: 1; min-width: 0; height: 32px; padding: 0 10px; border: 1px solid var(--pwk-border); border-radius: var(--pwk-radius);
+  background: var(--pwk-raised); color: var(--pwk-text); font: inherit; font-size: 13px;
+}
+.pwk .pwk-rewards-email input:focus { outline: none; border-color: var(--pwk-accent); }
+.pwk .pwk-rewards-email .pwk-btn { min-height: 32px; padding: 0 12px; font-size: 13px; border-radius: var(--pwk-radius); }
+
+/* -- groups: one row each, opened in place -------------------------------- */
+.pwk .pwk-rw-groups { display: grid; border-top: 1px solid var(--pwk-border); }
+.pwk .pwk-rw-group { border-bottom: 1px solid var(--pwk-border); }
+.pwk .pwk-rw-group summary {
+  display: flex; align-items: center; gap: 8px; min-height: 42px; padding: 0 2px;
+  list-style: none; cursor: pointer; font-size: 14px; font-weight: 600;
+}
+.pwk .pwk-rw-group summary::-webkit-details-marker { display: none; }
+.pwk .pwk-rw-group summary > span { flex: 1; }
+.pwk .pwk-rw-group summary small { color: var(--pwk-muted); font-size: 13px; font-weight: 500; }
+.pwk .pwk-rw-group summary small[data-full] { color: var(--pwk-good); }
+.pwk .pwk-rw-group summary svg { width: 14px; height: 14px; color: var(--pwk-muted); transition: transform 0.12s; }
+.pwk .pwk-rw-group[open] summary svg { transform: rotate(90deg); }
+.pwk .pwk-rw-group summary:focus-visible { outline: none; color: var(--pwk-accent); }
+.pwk .pwk-rw-group ul { display: grid; gap: 1px; margin: 0 0 10px; padding: 0; list-style: none; font-size: 13px; }
+.pwk .pwk-rw-group li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-height: 30px; }
+.pwk .pwk-rw-group li > span { flex: 1; min-width: 0; }
+.pwk .pwk-rw-group li[data-done] { color: var(--pwk-muted); }
+.pwk .pwk-rw-group li svg { width: 14px; height: 14px; flex: none; }
+.pwk .pwk-rw-group li[data-done] > svg { color: var(--pwk-good); }
+.pwk .pwk-rw-group li a {
+  display: flex; flex: 1; align-items: center; justify-content: space-between; gap: 8px; min-height: 30px;
+  margin: 0 -6px; padding: 0 6px; border-radius: var(--pwk-radius); color: var(--pwk-text); text-decoration: none;
+}
+.pwk .pwk-rw-group li a:hover { background: var(--pwk-raised); }
+.pwk .pwk-rw-group li a svg { color: var(--pwk-muted); }
+.pwk .pwk-rw-task > a { flex: 1; min-width: 0; margin: 0; padding: 0; }
+.pwk .pwk-rw-task > a:hover { background: none; color: var(--pwk-accent); }
+.pwk .pwk-rw-task small { color: var(--pwk-muted); font-size: 12px; }
+.pwk .pwk-rw-check { display: grid; gap: 6px; margin: 0 0 12px; }
+.pwk .pwk-rw-check .pwk-btn { display: inline-flex; align-items: center; justify-content: center; min-height: 32px; font-size: 13px; border-radius: var(--pwk-radius); }
+.pwk .pwk-rewards-board { justify-self: start; font-size: 13px; text-decoration: none; }
+
+/* -- the leaderboard ------------------------------------------------------ */
+.pwk .pwk-rewards-table-wrap { overflow-x: auto; }
+.pwk .pwk-rewards-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.pwk .pwk-rewards-table th {
+  padding: 8px 10px; border-bottom: 1px solid var(--pwk-border); color: var(--pwk-muted);
+  font-size: 12px; font-weight: 600; text-align: left; white-space: nowrap;
+}
+.pwk .pwk-rewards-table td { padding: 8px 10px; border-bottom: 1px solid color-mix(in srgb, var(--pwk-border) 60%, transparent); white-space: nowrap; }
+.pwk .pwk-rewards-table tr[data-you] td { background: color-mix(in srgb, var(--pwk-accent) 12%, transparent); }
+.pwk .pwk-rewards-table td small { color: var(--pwk-accent); font-weight: 600; }
+.pwk .pwk-rewards-tick { display: inline-flex; align-items: center; gap: 4px; color: var(--pwk-good); }
+.pwk .pwk-rewards-tick svg { width: 14px; height: 14px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .pwk .pwk-rewards-prompt, .pwk.pwk-rewards-drawer[open] { animation: none; }
+  .pwk .pwk-rw-group summary svg { transition: none; }
+}

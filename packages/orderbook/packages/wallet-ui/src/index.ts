@@ -1,39 +1,33 @@
 /**
- * @runerealm/orderbook/wallet-ui — the wallet control every Paralith site uses.
+ * @runerealm/orderbook/wallet-ui -- the public wallet kit (@paralith/wallet-kit)
+ * with what is Paralith's own on top: our analytics on every kit, and the
+ * hint domains our subdomains share. Rewards is an extension of the kit
+ * (`./rewards`); gas is the kit's own.
  *
  *   const kit = useWalletKit({ app, chains, sources, storageKey, hintDomains });
  *   <WalletKit kit={kit}> ... <WalletButton /> ... </WalletKit>
  *
- * Import './style.css' (`@runerealm/orderbook/wallet-ui.css`) once per site.
+ * Import `@runerealm/orderbook/wallet-ui.css` once per site.
  */
-export * from './types';
-export { useWalletKit, type WalletKit as WalletKitController, type WalletKitConfig } from './controller';
-export {
-  ConnectModal, themeStyle, useOptionalWallet, useWallet, WalletButton, WalletIcon, WalletKit, WalletKitProvider,
-  type WalletButtonProps,
-} from './ui';
-export { aoSource, type AoOptions, type AoWalletApi } from './adapters/ao';
-export { ensureNetwork, evmProvider, evmSource, safeIcon, type Eip1193, type EvmNetwork } from './adapters/evm';
-export {
-  SOLANA_NETWORK, standardSource, SUI_NETWORK,
-  type StandardAccount, type StandardNetwork, type StandardRegistry, type StandardWallet,
-} from './adapters/standard';
-export { AO_WALLET_LOGO, CHAIN_LOGO } from './logos';
-export { classify, short } from './errors';
-export { hintDomain, parseHints, serializeHints, HINT_COOKIE } from './hint';
+import { createElement } from 'react';
+import {
+  useWalletKit as useKit, WalletKitProvider as KitProvider,
+  type GasConfig, type WalletAnalytics, type WalletKitConfig,
+} from '@paralith/wallet-kit';
+import { identify, resetIdentity, track } from '@paralith/analytics';
 
-import { CHAIN_LOGO } from './logos';
-import type { ChainInfo } from './types';
+export * from '@paralith/wallet-kit';
 
-/** The networks our sites use, with their marks. */
-export const CHAINS = {
-  ao: { id: 'ao', name: 'AO', icon: CHAIN_LOGO.ao },
-  base: { id: 'base', name: 'Base', icon: CHAIN_LOGO.base },
-  sepolia: { id: 'base', name: 'Base Sepolia', icon: CHAIN_LOGO.base },
-  ethereum: { id: 'ethereum', name: 'Ethereum', icon: CHAIN_LOGO.ethereum },
-  solana: { id: 'solana', name: 'Solana', icon: CHAIN_LOGO.solana },
-  sui: { id: 'sui', name: 'Sui', icon: CHAIN_LOGO.sui },
-} satisfies Record<string, ChainInfo>;
+/** Every wallet kit on our sites reports to our analytics unless told otherwise. */
+export const PARALITH_ANALYTICS: WalletAnalytics = { identify, reset: resetIdentity, track };
+
+export function useWalletKit(config: WalletKitConfig) {
+  return useKit({ analytics: PARALITH_ANALYTICS, ...config });
+}
+
+export function WalletKitProvider(props: WalletKitConfig & { gas?: GasConfig; children?: React.ReactNode }) {
+  return createElement(KitProvider, { analytics: PARALITH_ANALYTICS, ...props });
+}
 
 /** The parent domain our subdomains share a last-used-wallet hint under; localhost so it can be tried in dev. */
 export const PARALITH_HINT_DOMAINS: readonly string[] = ['paralithmarkets.com', 'localhost'];

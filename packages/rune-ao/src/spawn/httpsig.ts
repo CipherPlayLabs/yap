@@ -14,8 +14,8 @@ const CRLF = '\r\n';
 const MAX_HEADER_LENGTH = 4096;
 const DERIVED_COMPONENTS = new Set(['method', 'target-uri', 'authority', 'scheme', 'request-target', 'path', 'query', 'query-param']);
 
-type Tabm = Buffer | { [key: string]: Tabm };
-type Value = string | number | boolean | null | Buffer | Value[] | { [key: string]: Value };
+export type Tabm = Buffer | { [key: string]: Tabm };
+export type Value = string | number | boolean | null | Buffer | Value[] | { [key: string]: Value };
 
 export const b64url = (buf: Uint8Array) => Buffer.from(buf).toString('base64')
   .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -94,7 +94,7 @@ function committerUri(address: string) {
   return 'uri-did-ar-' + lower + (mask << 3n).toString(36).padStart(9, '0');
 }
 
-function toTabm(value: Value): Tabm {
+export function toTabm(value: Value): Tabm {
   if (Buffer.isBuffer(value)) return value;
   if (typeof value === 'string') return Buffer.from(value, 'utf8');
   if (Array.isArray(value)) {
