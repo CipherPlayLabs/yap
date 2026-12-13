@@ -638,6 +638,36 @@ function yaptest()
   r, raw = send(ALICE, { Action = "Info" })
   ok("the true buckets restore again", has(raw, '"Daos":4'), raw)
 
+  -- Set-Reference: a redeployed stake-dao/1 ----------------------------------------
+  local REF2 = pid43("yapREF2")
+  local DAOCODE2 = "-- stake-dao/1, redeployed\nfunction compute() end"
+  procs[REF2] = { module = withNonce(DAOCODE2), definition = { ["execution-device"] = "lua@5.3a" } }
+  r = send(BOB, { Action = "Admin.Set-Reference", Reference = REF2 })
+  ok("a stranger cannot set the reference", errOf(r) == "Not authorised", errOf(r))
+  r = push(YAPDAO, { Action = "Admin.Set-Reference", Reference = "short" })
+  ok("the reference must be a process id", errOf(r) == "Reference must be a 43-character process id", errOf(r))
+  r = push(YAPDAO, { Action = "Admin.Set-Reference", Reference = pid43("NOCODE") })
+  ok("a reference whose code cannot be read is refused", errOf(r) == "The reference's code cannot be read", errOf(r))
+  r = push(YAPDAO, { Action = "Admin.Set-Reference", Reference = D4 })
+  ok("a listed DAO cannot be the reference", errOf(r) == "A listed DAO cannot be the reference", errOf(r))
+  ok("a refusal leaves the reference", has(pub("yapinfo"), '"Reference":"' .. REF .. '"'), pub("yapinfo"))
+  r, raw = push(YAPDAO, { Action = "Admin.Set-Reference", Reference = REF2 })
+  ok("an owner sets a new reference, published in yapinfo",
+    has(raw, '"Action":"Reference-Set"') and has(raw, '"Previous":"' .. REF .. '"')
+    and has(pub("yapinfo"), '"Reference":"' .. REF2 .. '"'), raw)
+  r = send(ALICE, { Action = "Register", Dao = dao(id("yap")) })
+  ok("a DAO on the old code no longer registers",
+    errOf(r) == "The DAO is not the canonical stake-dao/1 code", errOf(r))
+  local D6 = dao(id("yap"), { module = withNonce(DAOCODE2) })
+  r, raw = send(ALICE, { Action = "Register", Dao = D6 })
+  ok("a DAO on the new reference's code registers", has(raw, '"Action":"Registered"'), raw)
+  ok("DAOs listed under the old reference stay listed", has(bucket(D4), D4), bucket(D4))
+  pads[PAD].state, pads[PAD].gov = nil, FRESHGOV()
+  r, raw = send(ALICE, { Action = "Info" })
+  ok("a cold VM keeps the reference an owner set", has(raw, '"Reference":"' .. REF2 .. '"'), raw)
+  r = send(ALICE, { Action = "Register", Dao = dao(id("yap"), { module = withNonce(DAOCODE2) }) })
+  ok("and still registers against it", errOf(r) == nil, errOf(r))
+
   -- Gov verbs that are not owners' are answered by gov.lua -------------------------
   r = send(ALICE, { Action = "Gov.Approve-Code", ["Code-Root"] = string.rep("a", 64) })
   ok("a stranger cannot approve code", r and r.ok == false and r.error == "Not authorised", json.encode(r))

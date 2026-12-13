@@ -26,12 +26,14 @@
 --- Two equal owners (backend/native/gov.lua): the launch WALLET (the
 --- spawner) and the Yap DAO (Gov.Set-Dao), believed only as a
 --- scheduler-signed push from its own process id -- a passed proposal. Either
---- may Admin.Feature, Admin.Unfeature and Admin.Delist, and send the shared
+--- may Admin.Feature, Admin.Unfeature, Admin.Delist and Admin.Set-Reference,
+--- and send the shared
 --- gov.lua verbs (Gov.Set-Dao, Gov.Renounce-Wallet, Gov.Approve-Code,
 --- Gov.Upgrade).
 ---
 --- Definition tags (exact lowercase keys, read once):
----   Yap-Dao-Reference   the process whose code every registered DAO runs
+---   Yap-Dao-Reference   the process whose code every registered DAO runs,
+---                       until an owner's Admin.Set-Reference replaces it
 ---   Yap-Dao-Device      the DAOs' execution device        (optional, lua@5.3a)
 ---   Yap-Vanity-Prefix   every registered id starts with it, any case
 ---                       (optional, "yap"; "" accepts any id)
@@ -75,13 +77,20 @@ function TargetRefusal(msg, req)
   local self = type(req) == "table" and req.process or nil
   if type(self) ~= "string" or #self ~= 43 then return "Refused: this process id is unknown" end
   if #signatures == 1 and ids[1] == self then return nil end
-  if msg.target ~= self then return "Refused: not signed for this process" end
+  local key, named = "target", msg.target == self
+  if not named and type(msg["assign-to"]) == "string" then
+    key = "assign-to"
+    for part in msg["assign-to"]:gmatch("[^,]+") do
+      if part == self then named = true end
+    end
+  end
+  if not named then return "Refused: not signed for this process" end
   for _, s in ipairs(signatures) do
     local bound = false
-    for _, key in pairs(type(s.committed) == "table" and s.committed or {}) do
-      if key == "target" then bound = true end
+    for _, k in pairs(type(s.committed) == "table" and s.committed or {}) do
+      if k == key then bound = true end
     end
-    if not bound then return "Refused: the signature does not commit target" end
+    if not bound then return "Refused: the signature does not commit " .. key end
   end
   return nil
 end
@@ -526,8 +535,12 @@ local function configure(base)
   local s = S()
   if s.configured then return nil end
   if s.problem then return s.problem end
+  -- The published Reference wins over the definition's: it is the one an
+  -- owner last set (Admin.Set-Reference), and a VM that wakes keeps it.
+  local info = decodedTable(base and base.yapinfo)
+  local published = type(info) == "table" and info.Reference or nil
   local c = {
-    reference = definitionTag(base, "Yap-Dao-Reference"),
+    reference = validId(published) and published or definitionTag(base, "Yap-Dao-Reference"),
     device = tostring(definitionTag(base, "Yap-Dao-Device") or "lua@5.3a"),
     prefix = definitionTag(base, "Yap-Vanity-Prefix"),
   }
@@ -868,6 +881,21 @@ H["Admin.Delist"] = function(base, msg, req)
   local reason = tag(msg, "Reason")
   return reply(base, { Action = "Delisted", Dao = dao, Daos = s.count,
     Reason = text(reason, NOTE_MAX) and reason or nil })
+end
+
+--- Point Register at a new reference (a redeploy of stake-dao/1). Only DAOs
+--- registering from now on are checked against it; listed DAOs stay listed.
+H["Admin.Set-Reference"] = function(base, msg, req)
+  if not owner(base, req) then return fail(base, "Not authorised") end
+  local s = S()
+  local ref = tag(msg, "Reference")
+  if not validId(ref) then return fail(base, "Reference must be a 43-character process id") end
+  if s.daos[ref] or s.delisted[ref] then return fail(base, "A listed DAO cannot be the reference") end
+  if not referenceCode(ref) then return fail(base, "The reference's code cannot be read") end
+  local previous = s.config.reference
+  s.config.reference = ref
+  markState()
+  return reply(base, { Action = "Reference-Set", Reference = ref, Previous = previous })
 end
 
 -- The process ----------------------------------------------------------------------
