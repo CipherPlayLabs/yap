@@ -4,7 +4,8 @@ export async function readExecutionAt({ node, process, timestamp, fetchImpl = fe
   const root = node.replace(/\/+$/, '');
   const read = async (path, jsonHeaders = false) => {
     const response = await fetchImpl(`${root}/${path}`, {
-      ...(jsonHeaders ? { headers: { accept: 'application/json' } } : {}),
+      // A compute read never hits the node's cache: `no-cache` spares it hashing the whole state for the key.
+      headers: { ...(jsonHeaders ? { accept: 'application/json' } : {}), ...(path.includes('/compute&slot=') ? { 'cache-control': 'no-cache' } : {}) },
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000),
     });
     if (!response.ok) throw new Error(`Execution read failed (${response.status}).`);

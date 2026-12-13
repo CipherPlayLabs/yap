@@ -124,3 +124,6 @@ export function randomNonce(bytes = 12): string {
   for (const b of raw) s += String.fromCharCode(b);
   return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
+
+/** Where to get PUSD, which pays the node's gas. */
+export const PUSD_URL = 'https://bridge.paralithmarkets.com';

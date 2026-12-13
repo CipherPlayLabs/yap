@@ -1,6 +1,7 @@
 /// <reference lib="webworker" />
 /**
- * Grinds RSA-PSS signatures over one fixed signature base until the message id
+ * Grinds RSA-PSS signatures (SHA-256, 32-byte salt: an ANS-104 item's) over one
+ * fixed deep hash -- the spawn item's signature data -- until the item id
  * -- base64url(sha256(signature)) -- starts with the wanted prefix. (Not a suffix:
  * the last of 43 characters carries only 4 bits, so it is one of 16 values and
  * `win` or `yap` can never end an id.) PSS salts every
@@ -16,11 +17,12 @@ const b64url = (bytes: Uint8Array) => {
 
 self.onmessage = async (event: MessageEvent<Job>) => {
   const { jwk, base, prefix, ignoreCase } = event.data;
-  const key = await crypto.subtle.importKey('jwk', jwk, { name: 'RSA-PSS', hash: 'SHA-512' }, false, ['sign']);
+  const { alg: _alg, key_ops: _ops, ...bare } = jwk;
+  const key = await crypto.subtle.importKey('jwk', bare, { name: 'RSA-PSS', hash: 'SHA-256' }, false, ['sign']);
   const want = ignoreCase ? prefix.toLowerCase() : prefix;
   let tries = 0;
   for (;;) {
-    const signature = new Uint8Array(await crypto.subtle.sign({ name: 'RSA-PSS', saltLength: 64 }, key, base));
+    const signature = new Uint8Array(await crypto.subtle.sign({ name: 'RSA-PSS', saltLength: 32 }, key, base));
     const id = b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', signature)));
     tries += 1;
     if ((ignoreCase ? id.toLowerCase() : id).startsWith(want)) {

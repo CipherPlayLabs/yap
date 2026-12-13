@@ -15,6 +15,8 @@ export interface PushReceipts {
   delivered: boolean;
   receipts: Record<string, unknown>;
   terminal: string[];
+  /** Entries the node answered while still looking up whether their target is a process; it delivers them itself. */
+  pending: string[];
   reply: string | null;
 }
 export declare function parsePushReceipts(text: string | null | undefined): PushReceipts | null;

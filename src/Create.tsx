@@ -9,22 +9,29 @@
  * and the connected wallet then sends the Yap launchpad `Register`: the
  * launchpad checks the spawn on-chain and lists it. It is spawned on the
  * launchpad's node, whose scheduler the launchpad requires.
+ *
+ * The throwaway key pays for the spawn (and the DAO's outbox). On a node that
+ * enforces gas, the wallet first deposits the spawn's cost for that key,
+ * before the key signs anything.
  */
 import { useEffect, useState } from 'react';
 import { toast } from 'sonner';
+import { lunarAction, withLunarLink } from '../packages/sdk/src/lunar';
 import { ArrowLeft, ArrowRight, Check, Loader2, Sparkles } from 'lucide-react';
 import { createAoClient } from '@runerealm/ao/client';
 import daoPrefix from './generated/dao.prefix.lua?raw';
 import daoSuffix from './generated/dao.suffix.lua?raw';
 import { standaloneModule } from '@runerealm/orderbook/standalone';
-import { spawnVanity } from '@runerealm/ao/spawn';
+import { spawnVanity, throwawayKey } from '@runerealm/ao/spawn';
+import { fundLaunchGas, LaunchGasFundsError, planLaunchGas } from '@runerealm/ao/gas';
+import { formatUnits } from '@runerealm/orderbook/client';
 import {
   Button, Card, CardContent, CardHeader, CardTitle, Input, Label, Table, TableBody, TableCell, TableHead, TableRow,
 } from '@runerealm/orderbook/dao-ui';
 import { ID, message, short } from '@/lib/format';
 import { assertSequenced, createTags, ruleTags, tokenTags, type CreateFields } from '@/lib/create';
 import { LAUNCHPAD } from '@/lib/directory';
-import { registerTags, withNonce } from '@/lib/launchpad';
+import { PUSD_URL, registerTags, withNonce } from '@/lib/launchpad';
 import { normalizeNode } from '@/lib/target';
 import { cn } from '@/lib/utils';
 import { track } from '@paralith/analytics';
@@ -81,10 +88,12 @@ export function Create({ node, account, onConnect, onCreated }: Props) {
 
   /** List a spawned DAO on the launchpad; throws the launchpad's own refusal. */
   const register = async (dao: string) => {
-    if (!LAUNCHPAD) return;
-    const reply = await createAoClient({ node: LAUNCHPAD.node, process: LAUNCHPAD.launchpad })
-      .send<{ error?: string }>(registerTags(dao));
+    if (!LAUNCHPAD) return undefined;
+    const launchpad = LAUNCHPAD;
+    const { value: reply, link } = await withLunarLink(() => createAoClient({ node: launchpad.node, process: launchpad.launchpad })
+      .send<{ error?: string }>(registerTags(dao)));
     if (reply?.error) throw new Error(reply.error);
+    return link;
   };
 
   const submit = async () => {
@@ -98,22 +107,38 @@ export function Create({ node, account, onConnect, onCreated }: Props) {
     setBusy(true); setError('');
     const id = toast.loading('Creating DAO…');
     try {
+      // A DAO spawn is the key's only signature; the DAO sends nothing at spawn or on Register.
+      const key = await throwawayKey();
+      const gas = await planLaunchGas({ node: target, payer: key.address, spawns: 1 });
+      if (gas) {
+        toast.loading(`Gas · ${formatUnits(gas.amount, gas.decimals)} ${gas.symbol}`, { id });
+        await fundLaunchGas(gas);
+        toast.loading('Creating DAO…', { id });
+      }
       const made = await spawnVanity({
-        node: target, executionDevice: DAO_DEVICE, tags, prefix: 'yap', ignoreCase: true,
+        node: target, executionDevice: DAO_DEVICE, tags, prefix: 'yap', ignoreCase: true, key,
         // The shared DAO module: no definition inside (the DAO reads its own
         // spawn message), so every DAO runs the reference's bytes plus a nonce.
         lua: ({ scheduler }) => withNonce(standaloneModule({ prefix: daoPrefix, suffix: daoSuffix },
           { owner: scheduler, scheduler, definition: {} })),
       });
       toast.loading('Listing DAO…', { id });
-      try { await register(made.id); } catch (reason) {
+      let link;
+      try { link = await register(made.id); } catch (reason) {
         setUnlisted({ node: target, dao: made.id });
         throw new Error(`DAO created but not listed: ${message(reason)}`);
       }
-      toast.success('DAO created', { id });
+      toast.success('DAO created', { id, action: lunarAction(link) });
       track('dao_created', { dao: made.id });
       onCreated(target, made.id);
     } catch (reason) {
+      if (reason instanceof LaunchGasFundsError) {
+        const { amount, decimals, symbol } = reason.plan;
+        const text = `Not enough ${symbol} for gas: ${formatUnits(amount, decimals)} ${symbol}`;
+        setError(text);
+        toast.error(text, { id, action: { label: `Get ${symbol}`, onClick: () => window.open(PUSD_URL, '_blank', 'noopener') } });
+        return;
+      }
       setError(message(reason));
       toast.error(message(reason), { id });
     } finally {
@@ -126,8 +151,8 @@ export function Create({ node, account, onConnect, onCreated }: Props) {
     setBusy(true); setError('');
     const id = toast.loading('Listing DAO…');
     try {
-      await register(unlisted.dao);
-      toast.success('DAO listed', { id });
+      const link = await register(unlisted.dao);
+      toast.success('DAO listed', { id, action: lunarAction(link) });
       onCreated(unlisted.node, unlisted.dao);
     } catch (reason) {
       setError(`DAO created but not listed: ${message(reason)}`);

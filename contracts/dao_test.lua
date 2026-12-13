@@ -77,9 +77,12 @@ local function suite(part)
     return decoded(res), res
   end
   local refs = 0
+  --- As rune.lua and token.lua emit it: the notice declares the token applies
+  --- X-Transfer-Sequence once.
+  local SEQUENCED = "sequenced-v1"
   local function stake(who, amount, ref)
     refs = refs + 1
-    return deliver(TOKEN, { Action = "Credit-Notice", Sender = who,
+    return deliver(TOKEN, { Action = "Credit-Notice", Sender = who, ["Process-Transfer-Protocol"] = SEQUENCED,
       Quantity = tostring(amount), Reference = ref or ("t" .. refs) })
   end
   local function published(key)
@@ -185,7 +188,8 @@ local function suite(part)
   -- Staking ----------------------------------------------------------------------
 
   r = stake(ALICE, 500, "t1")
-  ok("the token's Credit-Notice stakes the Sender", r and r.staked == "500" and r.account == ALICE,
+  ok("the token's Credit-Notice stakes the Sender", r and r.staked == "500" and r.account == ALICE
+    and (published("daoinfo") or {}).TokenSequenced == "declared",
     json.encode(r))
   local _, rawStake = published("stake-" .. ALICE)
   ok("stake-<address> raw text is integral", rawStake and rawStake:find('"active":"500"', 1, true),
@@ -206,7 +210,8 @@ local function suite(part)
   r = stake("not-an-address", 7)
   ok("an unusable Sender is quarantined, not credited", errOf(r)
     and errOf(r):find("Quarantined", 1, true) ~= nil, errOf(r))
-  ok("quarantine is counted", (published("daoinfo") or {}).Quarantined == 1)
+  ok("quarantine is counted", (published("daoinfo") or {}).Quarantined == 1,
+    (published("daoinfo") or {}).Quarantined)
 
   stake(BOB, 300)
   stake(CAROL, 50)
@@ -376,26 +381,41 @@ local function suite(part)
     and transfer.Action == "Transfer" and transfer.Recipient == ALICE and transfer.Quantity == "200"
     and transfer["X-Transfer-Sequence"] == "1", transfer and json.encode(transfer))
   ok("a payout is pending until the token confirms", (published("daoinfo") or {}).PendingPayouts == 1)
-  -- A resend repeats the sequence, which only a sequenced-v1 token pays once:
-  -- an unsequenced one would pay it again out of other stakers' tokens.
-  local UNSEQUENCED = "The token has not shown it pays a sequence once (sequenced-v1), so a payout cannot be resent"
-  r, res = send(ALICE, { Action = "Resend-Payout", Payout = transfer and transfer["X-Reference"] })
-  ok("no resend, even by the recipient, until the token says it pays a sequence once",
-    errOf(r) == UNSEQUENCED and not (res and res.results and res.results.outbox), errOf(r))
-  send(ALICE, { Action = "Debit-Notice", ["X-Reference"] = "none", ["Transfer-Protocol"] = "sequenced-v1" })
-  deliver(TOKEN, { Action = "Debit-Notice", ["X-Reference"] = "none", ["X-Transfer-Protocol"] = "sequenced-v1" })
-  ok("neither a wallet nor an X- tag a sender could forward says it",
-    DaoState.tokenSequenced == false and (published("daoinfo") or {}).TokenSequenced == false)
-  deliver(TOKEN, { Action = "Debit-Notice", ["X-Reference"] = "none", ["Transfer-Protocol"] = "sequenced-v1" })
-  ok("the token's own notice does", DaoState.tokenSequenced == true
-    and (published("daoinfo") or {}).TokenSequenced == true)
   r, res = send(DAVE, { Action = "Resend-Payout", Payout = transfer and transfer["X-Reference"] })
+  ok("a payout sent moments ago is not resent yet", errOf(r) == "Resent recently; try again shortly"
+    and not (res and res.results and res.results.outbox), errOf(r))
+  T = T + 60000
+  -- Invariant (a): only the DAO's own row decides what a resend emits.
+  local function canonOut(res_)
+    local keys = {}
+    for k, m in pairs(res_ and res_.results and res_.results.outbox or {}) do keys[#keys + 1] = k .. "=" .. encode(m) end
+    table.sort(keys)
+    return table.concat(keys, ";")
+  end
+  local function copy(v)
+    if type(v) ~= "table" then return v end
+    local t = {}
+    for k, x in pairs(v) do t[k] = copy(x) end
+    return t
+  end
+  local savedState, savedBase, savedT, keepAo = DaoState, copy(base), T, ao
+  DaoState = copy(savedState)
+  ao = { resolve = function() return "error", "not_found" end }
+  local _, alone = send(DAVE, { Action = "Resend-Payout", Payout = transfer and transfer["X-Reference"] })
+  ao, DaoState, base, T = keepAo, savedState, savedBase, savedT
+  r, res = send(DAVE, { Action = "Resend-Payout", Payout = transfer and transfer["X-Reference"] })
+  ok("Resend-Payout emits the same outbox with every cross-process read failing",
+    canonOut(res) == canonOut(alone) and canonOut(res) ~= "", canonOut(res) .. "  vs  " .. canonOut(alone))
   local again = res and res.results and res.results.outbox and res.results.outbox.payout
-  ok("then anyone may resend, so an unpushed payout cannot hold the window shut",
+  ok("a minute later anyone may resend it, the same sequence: an absent recipient pins nothing",
     r and r.resent == true and again and again["X-Transfer-Sequence"] == "1"
     and again["X-Reference"] == transfer["X-Reference"] and again.Recipient == ALICE, errOf(r))
   r = deliver(OTHER, { Action = "Resend-Payout", Payout = transfer and transfer["X-Reference"] })
-  ok("a process too", r and r.resent == true, errOf(r))
+  ok("and once a minute only", errOf(r) == "Resent recently; try again shortly", errOf(r))
+  T = T + 60000
+  r, res = send(BOB, { Action = "Resend-Payout" })
+  ok("with no Payout named, every unconfirmed payout is resent", r and r.resent == 1
+    and res.results.outbox and res.results.outbox["payout-" .. transfer["X-Reference"]], json.encode(r))
   r = send(ALICE, { Action = "Debit-Notice", ["X-Reference"] = transfer and transfer["X-Reference"] })
   ok("a wallet cannot confirm a payout", errOf(r) == "Not authorised", errOf(r))
   r = deliver(TOKEN, { Action = "Debit-Notice", Recipient = ALICE, Quantity = "200",
@@ -708,7 +728,7 @@ local function suite(part)
 
   -- Replay protection is bounded: the oldest references give way to a floor.
   for i = 1, 256 do
-    deliver(TOKEN, { Action = "Credit-Notice", Sender = ERIN, Quantity = "1",
+    deliver(TOKEN, { Action = "Credit-Notice", Sender = ERIN, Quantity = "1", ["Process-Transfer-Protocol"] = SEQUENCED,
       Reference = "t" .. string.format("%d", 500000 + i) })
   end
   ok("at most 256 references are remembered, the busiest sender giving way",
@@ -804,13 +824,14 @@ local function suite(part)
     local erinBefore = snap(ERIN)
     for n, case in ipairs(stampCases) do
       local _, res = pinned(case[2], admitted, { Action = "Credit-Notice", Sender = ERIN, Quantity = "40",
+        ["Process-Transfer-Protocol"] = SEQUENCED,
         Reference = "t" .. string.format("%d", 700000 + n) })
       ok("the token's notice with " .. case[1] .. " stakes nothing",
         rawOf(res) ~= nil and rawOf(res):find('"error"', 1, true) ~= nil and snap(ERIN) == erinBefore
           and (published("daoinfo") or {}).TotalStaked == staked, rawOf(res))
     end
     local _, res = pinned(good, admitted, { Action = "Credit-Notice", Sender = ERIN, Quantity = "40",
-      Reference = "t700009" })
+      ["Process-Transfer-Protocol"] = SEQUENCED, Reference = "t700009" })
     ok("the same notice with every stamp admitted stakes", rawOf(res) ~= nil
       and rawOf(res):find('"staked":"40"', 1, true) ~= nil, rawOf(res))
 
@@ -835,21 +856,22 @@ local function suite(part)
       and (proposal("p1") or {}).status == "passed", rawOf(closed))
 
     -- The payout window: with the oldest unconfirmed payout 254 sequences back,
-    -- a withdrawal waits and its cooling stake stays where it is.
+    -- a withdrawal is booked and waits, unsent, instead of being refused.
     send(BOB, { Action = "Unstake", Quantity = "10" })
     T = T + 11 * 60 * 1000
     local seq = DaoState.payoutSeq
     DaoState.payouts.stuck = { id = "stuck", account = ALICE, amount = 1, sequence = seq - 254, at = T }
-    bobBefore = snap(BOB)
     local _, waiting = send(BOB, { Action = "Withdraw" })
-    ok("a full payout window refuses the withdrawal",
-      rawOf(waiting) == '{"error":"Payouts are waiting on the token; try again shortly"}'
-        and not (waiting.results.outbox and waiting.results.outbox.payout)
-        and DaoState.payoutSeq == seq and snap(BOB) == bobBefore, rawOf(waiting))
-    DaoState.payouts.stuck = nil
-    local _, paid = send(BOB, { Action = "Withdraw" })
-    ok("once it clears the same withdrawal pays", rawOf(paid) ~= nil
-      and rawOf(paid):find('"withdrawn":"10"', 1, true) ~= nil and DaoState.payoutSeq == seq + 1, rawOf(paid))
+    ok("a full payout window books the withdrawal and holds it back",
+      rawOf(waiting) ~= nil and rawOf(waiting):find('"withdrawn":"10"', 1, true) ~= nil
+        and rawOf(waiting):find('"sent":false', 1, true) ~= nil
+        and not (waiting.results.outbox and next(waiting.results.outbox))
+        and DaoState.payoutSeq == seq + 1, rawOf(waiting))
+    local _, settled = deliver(TOKEN, { Action = "Debit-Notice", ["X-Reference"] = "stuck" })
+    local released = settled.results.outbox and settled.results.outbox["payout-w" .. DaoState.epoch .. "-" .. (seq + 1)]
+    ok("the oldest payout's Debit-Notice sends it, the same sequence",
+      released and released.Recipient == BOB and released.Quantity == "10"
+        and released["X-Transfer-Sequence"] == tostring(seq + 1), rawOf(settled))
 
     -- A signed message counts once, near the time it was signed (fresh.lua):
     -- anyone can read it off the schedule and post the same bytes again.
@@ -1097,48 +1119,193 @@ local function suite(part)
 
   if part == "core" then
     -- lua-patch@1.0: a Yap or Rugless DAO runs the shared module, whose
-    -- bootstrap carries no definition, so it reads its own spawn message.
+    -- bootstrap carries no definition. The definition is its own spawn
+    -- message, which the schedule hands it as slot 0: nothing is resolved.
     local spawnMsg = { ["dao-name"] = "Frog DAO", ["dao-token"] = TOKEN, ["dao-ticker"] = "FROG",
       ["dao-denomination"] = "6", ["proposal-threshold"] = "100", ["voting-period"] = tostring(HOUR),
-      ["quorum-bps"] = "1000", ["pass-bps"] = "5000", ["max-active-proposals"] = "3" }
-    local keepAo, asked, up = ao, {}, false
-    ao = { resolve = function(path)
-      asked[#asked + 1] = path
-      if not up then error("node unreachable") end
-      local key = path:match("^/" .. SELF .. "/(.+)$")
-      if key and spawnMsg[key] then return "ok", spawnMsg[key] end
-      return "error", "not_found"
-    end }
-    DaoState = nil
-    local boot = { process = { commitments = sig(SCHED), ["scheduler-location"] = SCHED }, ["scheduler-location"] = SCHED }
-    local function info()
-      T = T + 1000
-      local res = compute(boot, { process = SELF, timestamp = T,
-        body = { commitments = sig(ALICE), target = SELF, Action = "Info" } }, {})
-      return decoded(res)
+      ["quorum-bps"] = "1000", ["pass-bps"] = "5000", ["max-active-proposals"] = "3",
+      ["unstake-delay"] = "0" }
+    local keepAo, asked = ao, {}
+    -- The spawn message as the node served it to a resolve, for the old reader.
+    local function resolver(answers)
+      return { resolve = function(path)
+        asked[#asked + 1] = path
+        local key = answers and path:match("^/" .. SELF .. "/(.+)$")
+        if key and spawnMsg[key] then return "ok", spawnMsg[key] end
+        return "error", "not_found"
+      end }
     end
+    local boot
+    local function run(body, slot)
+      T = T + 1000
+      local res = compute(boot, { process = SELF, slot = slot, timestamp = T, body = body }, {})
+      local value, raw = decoded(res)
+      return value, raw, res
+    end
+    local function info() return run({ commitments = sig(ALICE), target = SELF, Action = "Info" }) end
+    --- The spawn: one signature, whose id is the process id.
+    local function spawnBody(def, commitments)
+      local body = { commitments = commitments or { [SELF] = { committer = OWNER, alg = "rsa-pss-sha512" } },
+        type = "Process" }
+      for k, v in pairs(def) do body[k] = v end
+      return body
+    end
+    --- Spawn, stake 50 and unstake it: the payout's outbox, canonical.
+    local T0 = T
+    local function lifecycle(answers)
+      DaoState, asked, T = nil, {}, T0
+      boot = { process = { commitments = sig(SCHED), ["scheduler-location"] = SCHED }, ["scheduler-location"] = SCHED }
+      ao = resolver(answers)
+      run(spawnBody(spawnMsg), 0)
+      run({ commitments = sig(SCHED), ["from-process"] = TOKEN, target = SELF, action = "Credit-Notice",
+        sender = ALICE, quantity = "50", reference = "t1", ["process-transfer-protocol"] = "sequenced-v1" }, 1)
+      local _, unstaked, res = run({ commitments = sig(ALICE), target = SELF, Action = "Unstake", Quantity = "50" }, 2)
+      local keys = {}
+      for k, m in pairs(res and res.results and res.results.outbox or {}) do keys[#keys + 1] = k .. "=" .. encode(m) end
+      table.sort(keys)
+      return table.concat(keys, ";"), unstaked
+    end
+    local live = lifecycle(true)
+    local alone, unstaked = lifecycle(false)
+    ok("a bootstrap-only DAO acts the same with every cross-process read failing",
+      alone == live and alone:find('"Recipient":"' .. ALICE .. '"', 1, true) ~= nil, alone .. "  vs  " .. live)
+    ok("because it reads its definition from its own spawn message, resolving nothing",
+      #asked == 0 and unstaked:find('"unstaked":"50"', 1, true) ~= nil, unstaked)
     local got, text = info()
-    ok("an unreadable spawn message is not a final problem",
-      got and got.Configured == false and DaoState.configProblem == nil, text)
-    up, asked = true, {}
-    got, text = info()
-    ok("a bootstrap-only module configures from its own spawn message",
+    ok("a bootstrap-only module configures from slot 0",
       got and got.Configured == true and got.Name == "Frog DAO" and got.Token == TOKEN
       and string.find(text, '"Denomination":6', 1, true) ~= nil, text)
-    ok("it reads only its own definition keys", #asked == 15 and asked[1] == "/" .. SELF .. "/proposal-threshold", asked[1])
-    info()
-    ok("and reads them once", #asked == 15, #asked)
-    -- A resolved definition that is wrong never configures (and is re-read: a
-    -- spawn read that failed is indistinguishable from an absent key).
-    spawnMsg["dao-admin"] = OWNER
-    DaoState, asked = nil, {}
+    -- A definition carried by any other message is nobody's.
+    DaoState = nil
     boot = { process = { commitments = sig(SCHED), ["scheduler-location"] = SCHED }, ["scheduler-location"] = SCHED }
+    local sybil = spawnBody(spawnMsg, sig(ALICE))
+    sybil.target = SELF
+    run(sybil, 1)
     got, text = info()
-    ok("a resolved definition naming Dao-Admin never configures", got and got.Configured == false
-      and #asked == 15, text)
+    ok("definition tags on a message that is not the spawn configure nothing, for good",
+      got and got.Configured == false and DaoState.configProblem ~= nil, text)
+    -- A definition that is wrong never configures.
+    spawnMsg["dao-admin"] = OWNER
+    lifecycle(false)
     got, text = info()
-    ok("and is read again", got and got.Configured == false and #asked == 30, #asked)
+    ok("a spawn naming Dao-Admin never configures", got and got.Configured == false
+      and DaoState.configProblem == "Dao-Admin is not supported: the DAO is its own admin", text)
     ao = keepAo
+  end
+
+  if part == "core" then
+    -- A token that does not declare sequenced-v1 on its notices is asked by
+    -- behaviour: the sequence probe. Each case is a fresh DAO on token T2,
+    -- whose notices the test plays as that token's code would send them.
+    local T2 = "TOKENtwo" .. string.rep("t", 35)
+    local rules2 = {}
+    for k, v in pairs(RULES) do rules2[k] = v end
+    rules2["Dao-Token"] = T2
+    local function freshDao()
+      DaoState = nil
+      base = { process = definition(rules2), ["scheduler-location"] = SCHED }
+    end
+    local n2 = 0
+    local function stake2(who, amount)
+      n2 = n2 + 1
+      return deliver(T2, { Action = "Credit-Notice", Sender = who, Quantity = tostring(amount),
+        Reference = "t" .. string.format("%d", n2) })
+    end
+    local function outboxOf(res)
+      local list = {}
+      for k, m in pairs(res and res.results and res.results.outbox or {}) do list[#list + 1] = { key = k, m = m } end
+      table.sort(list, function(a, b) return a.key < b.key end)
+      return list
+    end
+    local function info2() return published("daoinfo") or {} end
+    -- As the token sends them: X- tags forwarded, lowercased in delivery.
+    local function debit(m, duplicate)
+      return deliver(T2, { Action = "Debit-Notice", Recipient = m.Recipient, Quantity = m.Quantity,
+        ["X-Reference"] = m["X-Reference"], ["X-Transfer-Sequence"] = m["X-Transfer-Sequence"],
+        ["X-Dao-Action"] = m["X-Dao-Action"], Duplicate = duplicate and "true" or nil,
+        TransferSequence = duplicate and m["X-Transfer-Sequence"] or nil })
+    end
+
+    -- An RNG-like token: dedupes, declares nothing on its notices.
+    freshDao()
+    local r1, res1 = stake2(ALICE, 100)
+    local probe = outboxOf(res1)
+    ok("an undeclared stake is held, not credited, and starts the probe",
+      r1 and r1.held == "100" and info2().TotalStaked == "0" and info2().TokenSequenced == "probing"
+        and info2().HeldStakes == 1, json.encode(r1))
+    ok("the probe pays the staker one atom twice under one X-Transfer-Sequence",
+      #probe == 2 and probe[1].m.Recipient == ALICE and probe[1].m.Quantity == "1"
+        and probe[1].m.target == T2 and probe[2].m.Recipient == ALICE
+        and probe[1].m["X-Transfer-Sequence"] == probe[2].m["X-Transfer-Sequence"]
+        and probe[1].m["X-Reference"] == probe[2].m["X-Reference"], json.encode(probe))
+    local _, resB = stake2(BOB, 50)
+    ok("stakes queue while the probe is out, and start no second probe",
+      info2().HeldStakes == 2 and #outboxOf(resB) == 0, json.encode(outboxOf(resB)))
+    local forged = deliver(OTHER, { Action = "Debit-Notice", ["X-Reference"] = probe[1].m["X-Reference"],
+      Duplicate = "true" })
+    ok("a Duplicate from any process but the token is ignored",
+      forged and forged.error == "Not authorised" and info2().TokenSequenced == "probing", json.encode(forged))
+    debit(probe[1].m, false)
+    local proven = debit(probe[2].m, true)
+    ok("the token's Duplicate answer to the repeat proves it, and credits every held stake",
+      proven and proven.outcome == "proven" and info2().TokenSequenced == "proven"
+        and info2().TotalStaked == "149" and info2().HeldStakes == 0, json.encode(info2()))
+    local later = stake2(CAROL, 7)
+    ok("once proven, later stakes credit directly", later and later.staked == "7"
+      and info2().TotalStaked == "156", json.encode(later))
+
+    -- A lost probe is re-sent from state until the token answers.
+    freshDao()
+    local _, resL = stake2(ALICE, 10)
+    local lost = outboxOf(resL)
+    local early = send(DAVE, { Action = "Resend-Payout", Payout = lost[1].m["X-Reference"] })
+    ok("the probe is not resent inside a minute", early and early.error == "Resent recently; try again shortly",
+      json.encode(early))
+    T = T + 60000
+    local _, resR = send(DAVE, { Action = "Resend-Payout" })
+    local again = outboxOf(resR)
+    ok("a minute later anyone's resend sends both again, same sequence",
+      #again == 2 and again[1].m["X-Transfer-Sequence"] == lost[1].m["X-Transfer-Sequence"]
+        and again[2].m["X-Reference"] == lost[1].m["X-Reference"], json.encode(again))
+    -- The first send had landed: both resends are repeats.
+    debit(again[1].m, true)
+    ok("and its Duplicate answer proves the token, charging the prober one atom",
+      info2().TokenSequenced == "proven" and info2().TotalStaked == "9", json.encode(info2()))
+
+    -- A token that does not dedupe pays both atoms: refused for good.
+    freshDao()
+    local _, resN = stake2(ALICE, 100)
+    local naive = outboxOf(resN)
+    stake2(BOB, 30)
+    debit(naive[1].m, false)
+    local refused = debit(naive[2].m, false)
+    ok("a token that pays the repeat is refused, and nothing is credited",
+      refused and refused.outcome == "refused" and info2().TokenSequenced == "refused"
+        and info2().TotalStaked == "0" and info2().HeldStakes == 2, json.encode(info2()))
+    local after = stake2(CAROL, 5)
+    ok("its later stakes are held too", after and after.error ~= nil and after.error:find("Return-Stake", 1, true) ~= nil
+      and info2().TotalStaked == "0", json.encode(after))
+    local _, resRet = send(ALICE, { Action = "Return-Stake" })
+    local back = outboxOf(resRet)
+    ok("a staker takes back what is held, less the two atoms the token already paid them",
+      #back == 1 and back[1].m.Recipient == ALICE and back[1].m.Quantity == "98", json.encode(back))
+    local none = send(ALICE, { Action = "Return-Stake" })
+    ok("once", none and none.error == "Nothing is held for you", json.encode(none))
+    T = T + 60000
+    local noResend = send(DAVE, { Action = "Resend-Payout", Payout = back[1].m["X-Reference"] })
+    ok("and nothing through a token that does not dedupe is ever resent",
+      noResend and noResend.error ~= nil and noResend.error:find("not known", 1, true) ~= nil, json.encode(noResend))
+    local _, resBob = send(BOB, { Action = "Return-Stake" })
+    ok("every staker can take theirs back", #outboxOf(resBob) == 1
+      and outboxOf(resBob)[1].m.Quantity == "30", json.encode(outboxOf(resBob)))
+
+    -- A declaring token never needs the probe.
+    freshDao()
+    local _, resD = deliver(T2, { Action = "Credit-Notice", Sender = ALICE, Quantity = "10", Reference = "t1",
+      ["Process-Transfer-Protocol"] = "sequenced-v1" })
+    ok("a token that declares sequenced-v1 on its notice skips the probe",
+      info2().TokenSequenced == "declared" and info2().TotalStaked == "10" and #outboxOf(resD) == 0,
+      json.encode(info2()))
   end
 
   out[#out + 1] = string.format("%d passed, %d failed", passed, failed)

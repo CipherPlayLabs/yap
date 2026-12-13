@@ -48,6 +48,27 @@ local function patchPath53b(key)
   return "/" .. tostring(key)
 end
 
+--- Key prefixes a contract publishes without keeping the value in the shadow
+--- (`Lua53bUnshadowed`, a list the contract sets): the shadow holds `true`, so
+--- every write of such a key is a patch and a read of it answers only that it
+--- is there. For keys the contract never reads back and rewrites only when
+--- they changed -- a pair's folded account buckets were 23.6 MB of a 72.9 MB
+--- heap as a second copy of what the node already stores (2026-11-30).
+local function unshadowed53b(key)
+  local list = Lua53bUnshadowed
+  if type(list) ~= "table" or type(key) ~= "string" then return false end
+  for _, prefix in ipairs(list) do
+    if string.sub(key, 1, #prefix) == prefix then return true end
+  end
+  return false
+end
+
+-- A code upgrade (Gov) re-runs this file over the shadow the old code kept:
+-- let go of the copies it may no longer hold, now rather than bucket by bucket.
+for key, value in pairs(Lua53bPublishedState) do
+  if value ~= true and unshadowed53b(key) then Lua53bPublishedState[key] = true end
+end
+
 --- Whether `key` may become a top-level published path.
 ---
 --- The node stores every published key as a path, and it reads some key
@@ -237,7 +258,9 @@ function compute(first, second, third)
       if not RUNTIME_ROOTS_53B[tostring(key)] and not Lua53bSafeKey(key) then return end
 
       local previous = public[key]
-      if value == nil then public[key] = nil else public[key] = value end
+      if value == nil then public[key] = nil
+      elseif unshadowed53b(key) then public[key] = true
+      else public[key] = value end
       if not RUNTIME_ROOTS_53B[tostring(key)] and previous ~= value then
         if value == nil then
           patches[#patches + 1] = { path = patchPath53b(key), delete = true }

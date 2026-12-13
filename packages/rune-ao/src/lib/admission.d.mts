@@ -1,3 +1,4 @@
+export { GasRequiredError, gasRequiredFrom, isGasRefusal, parseGasRequired } from './gas.mjs';
 type HeaderBag = { get(name: string): string | null } | Record<string, string | undefined>;
 type Refusable = { status: number; headers: HeaderBag; arrayBuffer?: () => Promise<unknown> };
 

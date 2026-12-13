@@ -6,7 +6,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./rewards": "./src/rewards/Rewards.tsx",
-    "./style.css": "./src/wallet-ui.css"
+    "./style.css": "./src/wallet-ui.css",
+    "./gas": "./src/gas.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit"
@@ -21,6 +22,7 @@
     "react": "^18.3.1"
   },
   "dependencies": {
-    "@paralith/analytics": "file:../../../../packages/analytics"
+    "@paralith/analytics": "file:../../../../packages/analytics",
+    "@paralith/wallet-kit": "^0.2.1"
   }
 }

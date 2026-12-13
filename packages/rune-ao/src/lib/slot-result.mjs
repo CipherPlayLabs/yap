@@ -28,7 +28,9 @@
  */
 
 /** Headers that make the node inline the result map instead of linking it. */
-export const SLOT_RESULT_HEADERS = Object.freeze({ accept: 'application/json', 'accept-bundle': 'true' });
+// `no-cache`: a compute read never hits the node's cache, and without it the node still hashes the
+// process's whole published state to build the key (2026-11-30: 134 -> 12 ms of server time a read).
+export const SLOT_RESULT_HEADERS = Object.freeze({ accept: 'application/json', 'accept-bundle': 'true', 'cache-control': 'no-cache' });
 
 /** The bundled result of one slot. */
 export const slotResultPath = (pid, slot) => `${pid}~process@1.0/compute&slot=${slot}/results`;
@@ -127,6 +129,12 @@ const receiptSlot = (r) => r !== null && typeof r === 'object' && r.status !== '
   && ((typeof r.slot === 'number' && Number.isSafeInteger(r.slot) && r.slot >= 0)
     || (typeof r.slot === 'string' && /^\d+$/.test(r.slot)));
 const receiptTerminal = (r) => r !== null && typeof r === 'object' && r.status === 'terminal';
+/**
+ * `{target, status: 'pending', reason: 'target_lookup'}`: the node answered while the entry
+ * still waited on looking up whether its target is a process at all (a wallet's notice). The
+ * node delivers it itself either way; nothing further is owed by this push (RC4e, 2026-11-29).
+ */
+const receiptLookup = (r) => r !== null && typeof r === 'object' && r.status === 'pending' && r.reason === 'target_lookup';
 
 /**
  * A delivering node's push answer (asked with `SLOT_RESULT_HEADERS`; without
@@ -142,7 +150,8 @@ const receiptTerminal = (r) => r !== null && typeof r === 'object' && r.status =
  * 2026-11-05 (`test/fixtures/push-receipts.json`).
  *
  * `delivered`: every entry has a definitive receipt (a slot, or terminal --
- * nothing is still owed, and repeating the push cannot change a terminal).
+ * nothing is still owed, and repeating the push cannot change a terminal), or
+ * is a target lookup the node finishes by itself (`pending`, listed).
  * `terminal` names the entries that will never arrive, for the caller to
  * report. Null when the body is not a result map at all (an error page, an
  * older node's answer): there are no receipts to judge by.
@@ -156,17 +165,19 @@ export function parsePushReceipts(text) {
   const keys = nonEmpty(outbox) ? Object.keys(outbox) : [];
   const receipts = {};
   const terminal = [];
+  const pending = [];
   let delivered = true;
   for (const key of keys) {
     const receipt = body[key];
     receipts[key] = receipt ?? null;
     if (receiptTerminal(receipt)) terminal.push(key);
+    else if (receiptLookup(receipt)) pending.push(key);
     else if (!receiptSlot(receipt)) delivered = false;
   }
   const output = body.output ?? body.results?.output;
   const data = output !== null && typeof output === 'object' ? output.data : undefined;
   return {
-    delivered, receipts, terminal,
+    delivered, receipts, terminal, pending,
     reply: typeof data === 'string' && data !== '' ? data : null,
   };
 }

@@ -5,6 +5,7 @@
  */
 import { useEffect, useId, useRef, useState } from 'react';
 import { toast } from 'sonner';
+import { lunarAction, withLunarLink } from '../packages/sdk/src/lunar';
 import { ArrowRight, LayoutGrid, Plus, Search, Settings } from 'lucide-react';
 import type { DaoSnapshot } from '@runerealm/orderbook/client';
 import {
@@ -102,7 +103,7 @@ export default function App() {
 
   const run: Run = async (_label, action, done) => {
     const id = toast.loading('Sending…');
-    try { await action(); toast.success(done, { id }); return true; }
+    try { const { link } = await withLunarLink(action); toast.success(done, { id, action: lunarAction(link) }); return true; }
     catch (reason) { toast.error(message(reason), { id }); return false; }
   };
   const open = (node: string, dao: string) => { setOpening(false); target.apply(node, dao); };

@@ -53,6 +53,11 @@ import {
   PUSH_SOCKET_CAP_MS, pushRequestInit, resolveTransportTimeouts,
 } from '../../../rune-ao/src/lib/transport-timeouts.mjs';
 import { AdmissionWaitAborted, isAdmissionRefusal, postAdmitted } from '../../../rune-ao/src/lib/admission.mjs';
+// A 402 is p4 refusing the write for gas: never accepted, never re-sent blindly (gas.mjs).
+import {
+  announceGasRequired, gasRequiredFrom, isGasRefusal, parseGasRequired, prepareGasLimit,
+} from '../../../rune-ao/src/lib/gas.mjs';
+export { GAS_REQUIRED_EVENT, GasRequiredError, isGasRequired } from '../../../rune-ao/src/lib/gas.mjs';
 // The slot-settle POLICY, shared byte-for-byte with `backend/native/hbclient.mjs`.
 // A shape handled in one transport and not the other is the defect that cost a
 // night of deploys; there is exactly one copy of it. See the file for the
@@ -517,7 +522,7 @@ function actionOf(tags: Tag[]): string | null {
 }
 
 export type WriteOutcome ='ok' | 'rejected' | 'accepted-unread' | 'delivery-failed'
-  | 'post-failed' | 'rate-limited' | 'timeout' | 'refused';
+  | 'post-failed' | 'rate-limited' | 'timeout' | 'refused' | 'gas-required';
 
 /**
  * Classify how one write ended.
@@ -534,6 +539,8 @@ function writeOutcome(reply: unknown, error: unknown): WriteOutcome {
   if (error instanceof OutboxDeliveryError) return 'delivery-failed';
   if (error instanceof AcceptedWriteError) return 'accepted-unread';
   if (error instanceof AdmissionRefusedError) return 'refused';
+  // Refused for gas before it was scheduled: never accepted, like a door refusal.
+  if ((error as { name?: string } | null)?.name === 'GasRequiredError') return 'gas-required';
   const name = (error as { name?: string } | null)?.name;
   const cause = (error as { cause?: { name?: string } } | null)?.cause?.name;
   const status = (error as { status?: number } | null)?.status;
@@ -581,6 +588,67 @@ export type WritePhase = 'signing' | 'settling';
 export type WritePhaseSink = (phase: WritePhase) => void;
 
 export type AcceptedWrite = { process: string; slot: number };
+
+/** A message the wallet signed and a scheduler accepted: enough to open it, and what it computed, in Lunar. */
+export type SignedWrite = { process: string; slot: number; id: string | null; node: string };
+type SignedScope = (write: SignedWrite) => void;
+
+/** ANS-104 signature length by signature type (arweave, ed25519, ethereum, solana). */
+const SIGNATURE_BYTES: Record<number, number> = { 1: 512, 2: 64, 3: 65, 4: 64 };
+
+/**
+ * A signed item's own id: base64url SHA-256 of its signature. This, not an
+ * `id` a node's reply may carry, names the message the wallet signed: a reply's
+ * `id` can be the unsigned (hmac) id, the assignment's or a result's, and a
+ * Lunar link to that opens something other than what the player signed.
+ */
+export async function signedItemId(raw: Uint8Array): Promise<string | null> {
+  const size = SIGNATURE_BYTES[raw[0] | (raw[1] << 8)];
+  if (!size || raw.length < 2 + size) return null;
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', raw.subarray(2, 2 + size) as BufferSource));
+  let text = '';
+  for (const byte of digest) text += String.fromCharCode(byte);
+  return btoa(text).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+// Module-wide, not per transport: an action may sign through any transport in the page.
+const openSignedScopes = new Set<SignedScope>();
+let synchronousSignedScope: SignedScope | null = null;
+
+/**
+ * Run `body` and collect the messages it signs, for the toast that reports it.
+ *
+ * A send started synchronously inside `body` is always its own. One started after
+ * an await belongs to `body` only while no other tracked action is open: with two
+ * open, it could be either, so neither gets it. A wrong link is worse than none.
+ */
+export async function trackSignedWrites<T>(body: () => Promise<T>): Promise<{ value: T; writes: SignedWrite[] }> {
+  const writes: SignedWrite[] = [];
+  const scope: SignedScope = (write) => { writes.push(write); };
+  const previous = synchronousSignedScope;
+  openSignedScopes.add(scope);
+  synchronousSignedScope = scope;
+  let result: Promise<T>;
+  try {
+    result = body();
+  } finally {
+    synchronousSignedScope = previous;
+  }
+  try {
+    return { value: await result, writes };
+  } finally {
+    openSignedScopes.delete(scope);
+  }
+}
+
+/** The scope a send started now belongs to (see `trackSignedWrites`). */
+function currentSignedScope(): SignedScope | null {
+  if (synchronousSignedScope) return synchronousSignedScope;
+  if (openSignedScopes.size !== 1) return null;
+  const [only] = openSignedScopes;
+  return only;
+}
+
 type WriteLifecycle = {
   phase: WritePhaseSink;
   accepted?: (write: AcceptedWrite) => void;
@@ -1167,10 +1235,27 @@ export function createHyperbeamTransport(config: HyperbeamConfig) {
     return COMPUTE_READ.test(url) ? transportTimeouts.computeReadMs : transportTimeouts.publishedReadMs;
   };
 
+  /**
+   * Signed reads (`setReadSigner`). A node that charges for a read names its
+   * payer by a signature (GAS_CHAIN_BILLING.md, "Paying for your own reads").
+   * The signer returns the headers that sign a read, or null to send it
+   * unsigned; it decides which reads need it (none, while the node's `read`
+   * price is 0). A read it fails to sign goes unsigned.
+   */
+  let readSigner: ((url: string) => Promise<Record<string, string> | null>) | null = null;
+
+  function setReadSigner(signer: ((url: string) => Promise<Record<string, string> | null>) | null): void {
+    readSigner = signer;
+  }
+
   async function getText(
     url: string, signal?: AbortSignal, htmlIsError = false,
     budgetMs = readBudgetMs(url), headers: Record<string, string> = { accept: 'text/plain' },
   ): Promise<string | null> {
+    if (readSigner) {
+      const signed = await readSigner(url).catch(() => null);
+      if (signed) headers = { ...headers, ...signed };
+    }
     const started = performance.now();
     const startedAt = Date.now();
     /* GETs are idempotent, so one transport-only retry is safe. Under a long
@@ -1187,12 +1272,17 @@ export function createHyperbeamTransport(config: HyperbeamConfig) {
        fallbacks in `readSlot`. */
     const compute = COMPUTE_READ.test(url);
     const tries = compute ? 1 : 2;
+    // A compute read never hits the node's cache, and without `no-cache` the node still builds
+    // the cache key: an ID over the process's whole published state (15-30 MB, thousands of
+    // keys) on every read. Measured 2026-11-30: 134 -> 12 ms of server time per read, the body
+    // byte-identical.
+    const sent = compute ? { ...headers, 'cache-control': 'no-cache' } : headers;
     let res: Response | undefined;
     let transportError: unknown;
     for (let attempt = 0; attempt < tries; attempt += 1) {
       const bound = boundedSignal(budgetMs, signal);
       try {
-        res = await fetch(url, { headers, signal: bound.signal });
+        res = await fetch(url, { headers: sent, signal: bound.signal });
         break;
       } catch (error) {
         // The caller cancelling is definitive. The budget expiring is not: it is
@@ -1574,6 +1664,16 @@ export function createHyperbeamTransport(config: HyperbeamConfig) {
     return await result;
   }
 
+  // The gas for a write's whole chain is held at the write (GAS_CHAIN_BILLING.md):
+  // it signs a `Gas-Limit` from the node's estimate, and the node answers a write
+  // the account cannot hold with a 402 (the top-up opens). A node that bills no
+  // chains, or an estimate that cannot be read, changes nothing.
+  async function withGasLimit(fields: Map<string, string>, node: string, pid: string): Promise<void> {
+    if (fields.has('gas-limit')) return;
+    const tag = await prepareGasLimit({ node, process: pid, action: fields.get('action') ?? null });
+    if (tag) fields.set('gas-limit', tag.value);
+  }
+
   async function sendMessage(options: Parameters<typeof scheduleMessage>[0]): Promise<Sent> {
     stateReads.clear();
     try { return await scheduleMessage(options); }
@@ -1609,6 +1709,7 @@ export function createHyperbeamTransport(config: HyperbeamConfig) {
     // signed. Looking at the original tag array can disagree on mixed-case
     // duplicates because HTTP header names are case-insensitive.
     const action = fields.get('action')?.toLowerCase() ?? null;
+    await withGasLimit(fields, clean(node ?? HB_NODE), pid);
 
     const tSign = performance.now();
     // Everything above this line is local: building the item costs nothing and
@@ -1656,6 +1757,12 @@ export function createHyperbeamTransport(config: HyperbeamConfig) {
       if (isAdmissionRefusal(res)) {
         throw new AdmissionRefusedError(`HyperBEAM ${candidate} refused the write: at its write limit.`);
       }
+      // Refused for gas before it was scheduled. Not a reason to try another
+      // node or to re-send: a top-up is what changes the answer.
+      if (isGasRefusal(res)) {
+        const account = await activeAddress().catch(() => null);
+        throw announceGasRequired(await gasRequiredFrom(res, { node: candidate, account, process: pid }));
+      }
       if (!res.ok) {
         let detail = res.headers.get('details') ?? '';
         if (!detail) {
@@ -1684,7 +1791,7 @@ export function createHyperbeamTransport(config: HyperbeamConfig) {
       live?.floor(clean(candidate), pid, slot);
       return {
         slot,
-        id: res.headers.get('id'),
+        id: await signedItemId(body) || res.headers.get('id'),
         node: candidate,
         action,
         // buildMs is measured from the top of this function and sendMs to the
@@ -1935,19 +2042,42 @@ export function createHyperbeamTransport(config: HyperbeamConfig) {
     if (!known || at >= known.at) knownHeads.set(key, { at, seenAt: Date.now() });
   }
 
+  /** In-flight `now/at-slot` reads, one per process: every writer waiting on that head shares it. */
+  const headReads = new Map<string, Promise<number | null>>();
+
+  /**
+   * The process's computed head. With `atLeast`, a head this transport already
+   * saw at or past it answers without a read: a head only rises, so "computed
+   * through slot N" never goes stale. Otherwise concurrent callers share one
+   * read. Every write used to poll this on its own, ~1.7 reads a write
+   * (2026-11-30, the swarm): the node's `/now` reads outweighed its slots.
+   */
   async function computedSlot(
-    pid: string, node: string, signal?: AbortSignal,
+    pid: string, node: string, signal?: AbortSignal, atLeast?: number,
   ): Promise<number | null> {
-    try {
-      const text = await getText(`${clean(node)}/${pid}~process@1.0/now/at-slot`, signal);
-      if (text === null || text.trim() === '') return null;
-      const value = Number(text.trim());
-      if (Number.isSafeInteger(value) && value >= 0) noteHead(`${clean(node)}|${pid}`, value);
-      return Number.isSafeInteger(value) && value >= 0 ? value : null;
-    } catch (err) {
-      throwIfCancelled(signal, err);
-      return null;
+    const key = `${clean(node)}|${pid}`;
+    if (atLeast !== undefined) {
+      const known = knownHeads.get(key);
+      if (known && known.at >= atLeast) return known.at;
     }
+    let reading = headReads.get(key);
+    if (!reading) {
+      reading = (async () => {
+        try {
+          const text = await getText(`${clean(node)}/${pid}~process@1.0/now/at-slot`);
+          if (text === null || text.trim() === '') return null;
+          const value = Number(text.trim());
+          if (Number.isSafeInteger(value) && value >= 0) noteHead(key, value);
+          return Number.isSafeInteger(value) && value >= 0 ? value : null;
+        } catch {
+          return null;
+        }
+      })().finally(() => headReads.delete(key));
+      headReads.set(key, reading);
+    }
+    const value = await reading;
+    throwIfCancelled(signal);
+    return value;
   }
 
   async function publishedReply(
@@ -2174,7 +2304,7 @@ export function createHyperbeamTransport(config: HyperbeamConfig) {
           firstReading = null;
           return Promise.resolve(reading);
         }
-        return computedSlot(pid, node, signal);
+        return computedSlot(pid, node, signal, slot);
       },
       slot,
       attempts: 4,
@@ -2236,7 +2366,7 @@ export function createHyperbeamTransport(config: HyperbeamConfig) {
         }
         nextWaitMs = capWaitMs > 0 ? Math.min(capWaitMs, nextWaitMs * 2) : 0;
       }
-      const at = await computedSlot(pid, node, signal);
+      const at = await computedSlot(pid, node, signal, slot);
       // Recovery found the slot computed -- but if the head has since moved far
       // past it, the "cached" re-read is a replay too.
       if (at !== null && tooLate(at)) throw new LateReplyError(slot, at);
@@ -2338,6 +2468,7 @@ export function createHyperbeamTransport(config: HyperbeamConfig) {
     if (!fields.has('subject')) fields.set('subject', 'self');
     const action = fields.get('action')?.toLowerCase() ?? null;
     const candidate = clean(node ?? HB_NODE);
+    await withGasLimit(fields, candidate, pid);
 
     const tSign = performance.now();
     // Everything above this line is local and commits to nothing.
@@ -2386,6 +2517,10 @@ export function createHyperbeamTransport(config: HyperbeamConfig) {
     if (isAdmissionRefusal(res)) {
       throw new AdmissionRefusedError(`HyperBEAM ${candidate} refused the write: at its write limit.`);
     }
+    if (isGasRefusal(res)) {
+      const account = await activeAddress().catch(() => null);
+      throw announceGasRequired(parseGasRequired(res, { node: candidate, account, process: pid, body: text }));
+    }
     if (!res.ok) {
       let detail = res.headers.get('details') ?? '';
       if (!detail) detail = text.slice(0, 200);
@@ -2409,7 +2544,7 @@ export function createHyperbeamTransport(config: HyperbeamConfig) {
     // composed write is told apart from a legacy one in the timing stream.
     const sent: Sent | null = slot === null ? null : {
       slot,
-      id: res.headers.get('id'),
+      id: await signedItemId(body) || res.headers.get('id'),
       node: candidate,
       action,
       timing: {
@@ -2469,6 +2604,11 @@ export function createHyperbeamTransport(config: HyperbeamConfig) {
     // write can never inherit this one while it settles.
     const lifecycle = synchronousWriteLifecycle;
     const onPhase = lifecycle?.phase;
+    const signedScope = currentSignedScope();
+    const signed = (sent: Sent) => {
+      try { signedScope?.({ process: pid, slot: sent.slot, id: sent.id, node: sent.node }); }
+      catch { /* an observer never fails a write */ }
+    };
     let reply: T | undefined;
     let readError: unknown;
     const countAttempt = () => { probe.attempts++; };
@@ -2493,6 +2633,7 @@ export function createHyperbeamTransport(config: HyperbeamConfig) {
           catch { /* an observer never fails a write */ }
           try { onSent?.({ slot: done.sent.slot, node: done.sent.node, id: done.sent.id }); }
           catch { /* an observer never fails a write */ }
+          signed(done.sent);
         }
         probe.reply = done.reply;
         return done.reply;
@@ -2512,6 +2653,7 @@ export function createHyperbeamTransport(config: HyperbeamConfig) {
     try { lifecycle?.accepted?.({ process: pid, slot: sent.slot }); }
     catch { /* an observer never fails a write */ }
     try { onSent?.({ slot: sent.slot, node: sent.node, id: sent.id }); } catch { /* an observer never fails a write */ }
+    signed(sent);
     const tRead = performance.now();
     let emitted: boolean | null = null;
     let late = false;
@@ -2700,6 +2842,7 @@ export function createHyperbeamTransport(config: HyperbeamConfig) {
     setLiveReads,
     watchProcess,
     setHoldReads,
+    setReadSigner,
     readsStaleSince,
     onReadsStale,
     readScheduledSlot,

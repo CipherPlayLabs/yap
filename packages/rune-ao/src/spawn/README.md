@@ -6,10 +6,11 @@ prefix `yap`) and Rugless (`products/rugless/src/Launch.tsx`, prefix `win`).
 
 | File | Role |
 |---|---|
-| `httpsig.ts` | Browser port of the spawn half of `backend/native/hbclient.mjs`: TABM encoding, `httpsig@1.0` HTTP encoding, nested hmac commitments, RFC 9421 signature base. No signing. |
-| `vanity.worker.ts` | One grinding thread (Web Worker): RSA-PSS signs a fixed base until the ID matches. |
-| `spawn.ts` | `spawnVanity()`: builds the definition, runs the workers, POSTs the spawn. The package export `./spawn`. |
-| `node.mjs` / `grind-worker.mjs` | The Node grinder (`worker_threads`, `node:crypto`) over the same `httpsig.ts`. Used by `backend/native/deploy-dao.mjs` and the Rugless scripts. |
+| `ans104.ts` | Browser port of `hbclient.mjs` `signSpawn` / `ans104-message.mjs`: the definition as one ANS-104 item with its module inline, signed with WebCrypto. `backend/native/ans104-browser-spawn.test.mjs` checks it against the Node encoder. |
+| `httpsig.ts` | Browser port of the spawn half of `backend/native/hbclient.mjs`: TABM encoding (`toTabm`, used by `ans104.ts`), `httpsig@1.0` HTTP encoding, RFC 9421 signature base. Spawns no longer use its httpsig half; `read-signer.mjs` signs reads with it. |
+| `vanity.worker.ts` | One grinding thread (Web Worker): RSA-PSS signs the spawn item's deep hash until the ID matches. |
+| `spawn.ts` | `spawnVanity()`: builds the definition, runs the workers, POSTs the ANS-104 spawn. The package export `./spawn`. |
+| `node.mjs` / `grind-worker.mjs` | The Node grinder (`worker_threads`, `node:crypto`) over `hbclient.mjs` `signSpawn`. Used by the deploy scripts and the swarm launcher. |
 | `crypto.d.ts` | Types for `crypto`, which the browser build aliases to crypto-browserify (`vite-plugin-node-polyfills`). |
 
 The consuming app must include the `crypto` and `buffer` polyfills (see
@@ -19,21 +20,27 @@ The consuming app must include the `crypto` and `buffer` polyfills (see
 
 Measured on hyperbeam.tylerw.ai:
 
-- **Process ID = base64url(sha256(spawn RSA-PSS signature)).** It is the hash of
-  the signature, not of the definition.
-- RSA-PSS salts every signature at random. Re-signing the **same** encoded
-  definition yields a new, equally valid signature, and so a new ID.
+- **Process ID = base64url(sha256(the spawn item's RSA-PSS signature)).** It is
+  the hash of the signature, not of the definition.
+- RSA-PSS salts every signature at random. Re-signing the **same** item's deep
+  hash yields a new, equally valid signature, and so a new ID.
+
+Every spawn is ANS-104 (since 2026-12-08): a node verifying a process replays
+it from its Arweave-archived spawn, and no node archives an httpsig spawn, so
+a launch on public signed httpsig could never be verified by a peer.
 
 So grinding is:
 
-1. Encode the definition once (`prepare()` → signature base).
-2. Generate a throwaway 2048-bit RSA-PSS/SHA-512 key, export it as JWK.
-3. Start `min(16, navigator.hardwareConcurrency || 4)` workers. Each signs the
-   base with `saltLength: 64`, hashes the signature, and stops when the ID matches.
-4. Seal the headers with the winning signature (`sealed()`) and POST to
-   `/~scheduler@1.0/schedule` (falls back to `/schedule` on 404). Anything but
-   200 throws `Spawn refused (<status>): …`.
-5. Return the ID computed locally with `idOf(signature)`.
+1. Generate a throwaway 4096-bit RSA-PSS/SHA-256 key (an ANS-104 signature
+   needs one), export it as JWK.
+2. Sign the definition once as ANS-104 (`ans104.ts` `signSpawn`), keeping the
+   root item's deep hash.
+3. Start `min(16, navigator.hardwareConcurrency || 4)` workers. Each signs that
+   deep hash with `saltLength: 32`, hashes the signature, and stops when the ID matches.
+4. Put the winning signature in the root item (`withRootSignature`) and POST it
+   as `application/ans104` to `/~scheduler@1.0/schedule` (falls back to
+   `/schedule` on 404). Anything but 200 throws `Spawn refused (<status>): …`.
+5. Return the ID computed locally (the node's answer must match it).
 
 The node allows CORS from any origin, so the browser posts directly. The ID is
 computed locally rather than read from the `process` response header.
@@ -85,18 +92,18 @@ An ID can only be ground to **start** with a string. It cannot **end** with
 character carries only 4 bits, so it is always one of
 `A E I M Q U Y c g k o s w 0 4 8`.
 
-| Prefix | Odds per signature | Mean time, 8 threads at ~830 sig/s each |
+| Prefix | Odds per signature | Mean time, 8 threads at ~230 sig/s each |
 |---|---|---|
-| `yap`, `ignoreCase: true` (Yap) | 1 in 32,768 (each letter matches 2 of 64) | ~5 s |
-| `win`, exact (Rugless) | 1 in 262,144 (64³) | ~40 s |
+| `yap`, `ignoreCase: true` (Yap) | 1 in 32,768 (each letter matches 2 of 64) | ~18 s |
+| `win`, exact (Rugless) | 1 in 262,144 (64³) | ~140 s |
 
 General rule: `64^-n` for an exact prefix of length `n`; each letter counts
 `1/32` instead of `1/64` with `ignoreCase`. Throughput was measured at about
-830 signatures/s per thread (WebCrypto, 2048-bit). The time is an average;
-the number of tries is geometric, so some runs take several times longer.
+230 signatures/s per thread (WebCrypto RSA-4096 in Node 22, 2026-12-08; the
+2048-bit httpsig key it replaced did ~1,100). The time is an average; the
+number of tries is geometric, so some runs take several times longer.
 
-Key size: 2048-bit is the floor. A 1024-bit key cannot produce an
-`rsa-pss-sha512` signature with a 64-byte salt.
+Key size: 4096-bit, fixed: an ANS-104 (Arweave) signature is 512 bytes.
 
 ## Security notes
 
@@ -110,7 +117,7 @@ Key size: 2048-bit is the floor. A 1024-bit key cannot produce an
   base covers every encoded field. Changing the code or any tag means a new ID.
 - **A prefix proves nothing.** Anyone can grind `win` or `yap` in under a minute.
   It is branding. To trust a process, check its definition (for example its module
-  bytes at `/<pid>/module/body`), not its ID.
+  bytes at `/<pid>/module/data`), not its ID.
 - The key is generated `extractable` because it must be exported as JWK to reach
   the workers.
 
@@ -161,20 +168,21 @@ browser version as follows:
 | `prefix` | required | required; empty means sign once, no grinding |
 | Scheduler | always read from the node | optional `scheduler` |
 | POST | `/~scheduler@1.0/schedule`, then `/schedule` on 404 | `/~scheduler@1.0/schedule` only |
-| Encoding | httpsig | httpsig; ANS-104 when given `metadata` (below) |
+| Encoding | ANS-104 (`ans104.ts`), never published by the browser | ANS-104, always; published to Arweave when given `metadata` (below) |
 
 ### ANS-104 in a deploy (`metadata`)
 
-An httpsig id is never an Arweave id, so an explorer (Lunar) cannot open it.
-Given `metadata` (`deployMetadata()`, a deploy's choice), `spawnVanity` signs
-the definition as ANS-104 instead (`backend/native/hbclient.mjs` `signSpawn`),
-adds `data-protocol`, `variant`, `scheduler` and `app-name` (`appName`), grinds
+An httpsig id is never an Arweave id, so an explorer (Lunar) cannot open it
+and a verifying node cannot replay it. `spawnVanity` always signs the
+definition as ANS-104 (`backend/native/hbclient.mjs` `signSpawn`), adds
+`data-protocol`, `variant`, `scheduler` and `app-name` (`appName`), and grinds
 by re-signing the ROOT item's deep hash (RSA-PSS, SHA-256, salt 32,
-`grind-worker.mjs` `scheme: 'ans104'`), publishes the module and spawn items
-to Arweave, then schedules the same bytes. `metadata.payer` (a JWK) pays for a
-throwaway signer's upload through Turbo credit sharing.
+`grind-worker.mjs` `scheme: 'ans104'`). Given `metadata` (`deployMetadata()`,
+every deploy) it publishes the module and spawn items to Arweave first, then
+schedules the same bytes. `metadata.payer` (a JWK) pays for a throwaway
+signer's upload through Turbo credit sharing.
 
-- The key must be 4096-bit: `throwawayKey({ ans104: true })`. It grinds about
+- The key must be 4096-bit: `throwawayKey()` (the default). It grinds about
   6.5x slower than 2048-bit (156 vs 1,022 signatures/s per thread, Node):
   `yap` (any case) ~15-90 s, `win` exact ~2-5 min on 16 threads.
 - The node serves the code at `/<pid>/module/data`, not `module/body`.

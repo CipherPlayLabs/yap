@@ -10,7 +10,14 @@
  *
  * The refusal is a load signal, not an error: a write that is refused and then
  * accepted is an ordinary write that waited.
+ *
+ * Its sibling is `402` (gas.mjs): p4 refusing a write the payer cannot cover.
+ * Also never accepted, but waiting does not change the answer -- a top-up
+ * does -- so `postAdmitted` returns it at once and every write path throws
+ * `GasRequiredError` instead of re-sending.
  */
+export { GasRequiredError, gasRequiredFrom, isGasRefusal, parseGasRequired } from './gas.mjs';
+
 export const ADMISSION_HEADER = 'hb-admission';
 
 /** Base and cap of the exponential part of the wait, before jitter. */
